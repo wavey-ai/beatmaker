@@ -31,6 +31,18 @@ pub struct BeatmakerStep {
     pub rung: f64,
     pub rpm: f64,
     pub turns: u32,
+    /// The ring shifted off the seam, in turns, within `SWING_TURNS`.
+    #[serde(default)]
+    pub swing: f64,
+    /// Whether the heads stand behind the needle for this step: the room's
+    /// THREE NEEDLES as it stood when the ring was laid.
+    #[serde(default = "needles_out")]
+    pub needles: bool,
+    /// How many of this step's turns the motor is given to reach its RPM.
+    /// Zero is a cut on the seam; above zero the compile writes the glide
+    /// out as a ramp of `pitch` events and the tear is in the log.
+    #[serde(default)]
+    pub glide: u32,
     pub score: RingScore,
 }
 
@@ -49,7 +61,9 @@ pub struct BeatmakerDocument {
     pub bpm: f64,
     pub cut_rpm: f64,
     /// The side, scored per ring, as the last `propose` left it. Kept so a
-    /// proposal can be recomputed after a step without re-sending it.
+    /// proposal can be recomputed after a step without re-sending it — and
+    /// dropped by `kept()` before the document goes into a take's note,
+    /// where a thousand ring scores are a thousand rows nobody reads.
     #[serde(default)]
     pub side: Vec<RingScore>,
 }
@@ -65,6 +79,14 @@ impl BeatmakerDocument {
             cut_rpm,
             side: Vec::new(),
         }
+    }
+
+    /// The document as it is kept beside a take: the bar and what it was
+    /// aimed at, without the scored side or the proposal standing when DUB
+    /// was pressed. Both are working state — the side is around a thousand
+    /// rows — and neither reopens the beat for editing.
+    pub fn kept(&self) -> Self {
+        Self { side: Vec::new(), proposal: None, ..self.clone() }
     }
 
     fn platter_proposals(&self) -> Vec<StepProposal> {
@@ -86,7 +108,17 @@ impl BeatmakerDocument {
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum BeatmakerAction {
     /// A genre chip: the reach that names the RPM and the rung.
-    SetTarget { genre: String, fader_min_rpm: f64, fader_max_rpm: f64 },
+    SetTarget {
+        genre: String,
+        fader_min_rpm: f64,
+        fader_max_rpm: f64,
+        /// The tune's own rungs, measured off its envelope, so the chip
+        /// weighs the feel by what this record actually does. Absent
+        /// before the record has been sensed; then the arithmetic decides
+        /// alone.
+        #[serde(default)]
+        rung_fits: Vec<needle_fit::RungFit>,
+    },
     /// The hand locked a ring: it becomes a step, scored.
     LockRing {
         id: String,
@@ -99,13 +131,18 @@ pub enum BeatmakerAction {
         step_kind: Option<StepKind>,
         #[serde(default)]
         turns: Option<u32>,
+        #[serde(default)]
+        needles: Option<bool>,
     },
     /// The proposal on the lane, taken as the next step.
-    TakeProposal { id: String, score: RingScore },
+    TakeProposal { id: String, score: RingScore, #[serde(default)] needles: Option<bool> },
     SetStepKind { id: String, step_kind: StepKind },
     SetStepRung { id: String, rung: f64 },
     SetStepRpm { id: String, rpm: f64 },
     SetStepTurns { id: String, turns: u32 },
+    SetStepGlide { id: String, glide: u32 },
+    SetStepSwing { id: String, swing: f64 },
+    SetStepNeedles { id: String, needles: bool },
     RemoveStep { id: String },
     Clear,
     /// The side's rings, scored, and where the needle is: the autopilot
@@ -139,6 +176,20 @@ fn clamp_turns(turns: u32) -> u32 {
     turns.clamp(1, MAXIMUM_TURNS)
 }
 
+fn needles_out() -> bool {
+    true
+}
+
+fn clamp_swing(swing: f64) -> f64 {
+    if swing.is_finite() { swing.clamp(-needle_fit::SWING_TURNS, needle_fit::SWING_TURNS) } else { 0.0 }
+}
+
+/// A glide cannot outrun the step it belongs to: the motor has the step's
+/// turns to reach the speed and no more.
+fn clamp_glide(glide: u32, turns: u32) -> u32 {
+    glide.min(turns)
+}
+
 /// One edit to the room's document.
 pub fn transition_beatmaker(input: BeatmakerTransitionInput) -> BeatmakerTransition {
     let mut document = input.document;
@@ -147,11 +198,12 @@ pub fn transition_beatmaker(input: BeatmakerTransitionInput) -> BeatmakerTransit
     }
     let before = document.clone();
     match input.action {
-        BeatmakerAction::SetTarget { genre, fader_min_rpm, fader_max_rpm } => {
-            let reaches = needle_fit::reach(document.bpm, document.cut_rpm, fader_min_rpm, fader_max_rpm);
+        BeatmakerAction::SetTarget { genre, fader_min_rpm, fader_max_rpm, rung_fits } => {
+            let reaches =
+                needle_fit::reach(document.bpm, document.cut_rpm, fader_min_rpm, fader_max_rpm, &rung_fits);
             document.target = reaches.into_iter().find(|reach| reach.genre == genre);
         }
-        BeatmakerAction::LockRing { id, score, rung, rpm, step_kind, turns } => {
+        BeatmakerAction::LockRing { id, score, rung, rpm, step_kind, turns, needles } => {
             if document.steps.len() < MAXIMUM_STEPS && !id.is_empty() {
                 let target = document.target.as_ref();
                 document.steps.push(BeatmakerStep {
@@ -161,12 +213,15 @@ pub fn transition_beatmaker(input: BeatmakerTransitionInput) -> BeatmakerTransit
                     rung: clamp_rung(rung.or_else(|| target.map(|reach| reach.rung)).unwrap_or(RUNGS[4])),
                     rpm: clamp_rpm(rpm.or_else(|| target.map(|reach| reach.rpm)).unwrap_or(document.cut_rpm)),
                     turns: clamp_turns(turns.unwrap_or(1)),
+                    swing: 0.0,
+                    needles: needles.unwrap_or(true),
+                    glide: 0,
                     score,
                 });
                 document.proposal = None;
             }
         }
-        BeatmakerAction::TakeProposal { id, score } => {
+        BeatmakerAction::TakeProposal { id, score, needles } => {
             if let Some(proposal) = document.proposal.take() {
                 if document.steps.len() < MAXIMUM_STEPS && !id.is_empty() {
                     let score = if score.start_frame == proposal.start_frame {
@@ -188,6 +243,9 @@ pub fn transition_beatmaker(input: BeatmakerTransitionInput) -> BeatmakerTransit
                         rung: clamp_rung(proposal.rung),
                         rpm: clamp_rpm(proposal.rpm),
                         turns: 1,
+                        swing: 0.0,
+                        needles: needles.unwrap_or(true),
+                        glide: 0,
                         score,
                     });
                 }
@@ -211,6 +269,22 @@ pub fn transition_beatmaker(input: BeatmakerTransitionInput) -> BeatmakerTransit
         BeatmakerAction::SetStepTurns { id, turns } => {
             if let Some(step) = document.steps.iter_mut().find(|step| step.id == id) {
                 step.turns = clamp_turns(turns);
+                step.glide = clamp_glide(step.glide, step.turns);
+            }
+        }
+        BeatmakerAction::SetStepGlide { id, glide } => {
+            if let Some(step) = document.steps.iter_mut().find(|step| step.id == id) {
+                step.glide = clamp_glide(glide, step.turns);
+            }
+        }
+        BeatmakerAction::SetStepSwing { id, swing } => {
+            if let Some(step) = document.steps.iter_mut().find(|step| step.id == id) {
+                step.swing = clamp_swing(swing);
+            }
+        }
+        BeatmakerAction::SetStepNeedles { id, needles } => {
+            if let Some(step) = document.steps.iter_mut().find(|step| step.id == id) {
+                step.needles = needles;
             }
         }
         BeatmakerAction::RemoveStep { id } => {
@@ -300,6 +374,9 @@ pub fn document_to_performance(
             rung: step.rung,
             rpm: step.rpm,
             turns: step.turns,
+            swing: step.swing,
+            needles: step.needles,
+            glide: step.glide,
         })
         .collect();
     needle_fit::steps_to_performance(&steps, world, sample_rate, native_rpm, id, name)
@@ -312,8 +389,11 @@ pub fn document_to_performance(
 pub struct BeatmakerGenre {
     pub id: &'static str,
     pub title: &'static str,
-    pub felt_bpm: f64,
-    pub counted_bpm: f64,
+    /// The two zones a genre may be landed in, low and high. A genre is
+    /// never one number: dubstep is counted at 140 and felt at 70, and a
+    /// record can be put in either by the same fader.
+    pub counted_bpm: [f64; 2],
+    pub felt_bpm: [f64; 2],
     pub feel: &'static str,
 }
 
@@ -331,6 +411,12 @@ pub struct BeatmakerCopy {
     pub platter: &'static str,
     pub found: &'static str,
     pub empty: &'static str,
+    pub phase: &'static str,
+    pub seam: &'static str,
+    pub swing: &'static str,
+    pub glide: &'static str,
+    pub diff: &'static str,
+    pub feel: &'static str,
 }
 
 /// The room's numbers, once, for both platforms: the ladder, the genres,
@@ -357,6 +443,16 @@ pub struct BeatmakerContract {
     /// The find-the-beat lamp's curve: fit → brightness, as `pow`.
     pub lamp_gamma: f64,
     pub phase_scan_step_turns: f64,
+    /// Two ring starts closer than this fraction of a turn are one ring.
+    pub ring_identity_turns: f64,
+    /// How far a step may be swung off its seam, either way, in turns.
+    pub swing_turns: f64,
+    /// The travel of the PHASE lane, in turns: the lane is the deck's own
+    /// nudge over one revolution, not a scrubber of its own.
+    pub phase_travel_turns: f64,
+    /// A live replay and its offline render are the same take at and below
+    /// this many decibels of difference.
+    pub parity_decibels: f64,
     pub copy: BeatmakerCopy,
 }
 
@@ -372,11 +468,11 @@ pub fn beatmaker_document() -> BeatmakerContract {
         rung_titles: ["1/16", "1/8", "3/16", "1/4", "1/3", "3/8"],
         rung_amounts,
         genres: vec![
-            BeatmakerGenre { id: "dubstep", title: "DUBSTEP", felt_bpm: 70.0, counted_bpm: 140.0, feel: "flip" },
-            BeatmakerGenre { id: "dub", title: "DUB", felt_bpm: 75.0, counted_bpm: 75.0, feel: "lock" },
-            BeatmakerGenre { id: "house", title: "HOUSE", felt_bpm: 124.0, counted_bpm: 124.0, feel: "lock" },
-            BeatmakerGenre { id: "footwork", title: "FOOTWORK", felt_bpm: 160.0, counted_bpm: 160.0, feel: "flip" },
-            BeatmakerGenre { id: "jungle", title: "JUNGLE", felt_bpm: 170.0, counted_bpm: 170.0, feel: "lock" },
+            BeatmakerGenre { id: "dubstep", title: "DUBSTEP", counted_bpm: [138.0, 142.0], felt_bpm: [69.0, 71.0], feel: "flip" },
+            BeatmakerGenre { id: "dub", title: "DUB", counted_bpm: [70.0, 80.0], felt_bpm: [70.0, 80.0], feel: "lock" },
+            BeatmakerGenre { id: "house", title: "HOUSE", counted_bpm: [120.0, 128.0], felt_bpm: [120.0, 128.0], feel: "lock" },
+            BeatmakerGenre { id: "footwork", title: "FOOTWORK", counted_bpm: [158.0, 162.0], felt_bpm: [79.0, 81.0], feel: "flip" },
+            BeatmakerGenre { id: "jungle", title: "JUNGLE", counted_bpm: [165.0, 175.0], felt_bpm: [82.5, 87.5], feel: "lock" },
         ],
         step_count: STEP_COUNT,
         maximum_steps: MAXIMUM_STEPS,
@@ -387,6 +483,10 @@ pub fn beatmaker_document() -> BeatmakerContract {
         flip_threshold: needle_fit::FLIP_THRESHOLD,
         lamp_gamma: 0.6,
         phase_scan_step_turns: 1.0 / 32.0,
+        ring_identity_turns: needle_fit::RING_IDENTITY_TURNS,
+        swing_turns: needle_fit::SWING_TURNS,
+        phase_travel_turns: 1.0,
+        parity_decibels: -60.0,
         copy: BeatmakerCopy {
             title: "BEATMAKER",
             autopilot: "AUTOPILOT",
@@ -399,6 +499,12 @@ pub fn beatmaker_document() -> BeatmakerContract {
             platter: "PLATTER",
             found: "FOUND",
             empty: "Lock a groove to lay the first step.",
+            phase: "NUDGE TOWARD THE LAMP · HOLD TO JUMP",
+            seam: "SEAM CLOSES IN",
+            swing: "SWING",
+            glide: "GLIDE",
+            diff: "DIFF",
+            feel: "FEEL",
         },
     }
 }
@@ -427,12 +533,20 @@ mod tests {
     #[test]
     fn a_bar_is_made_by_locking_taking_and_editing() {
         let document = BeatmakerDocument::new(108.0, 45.0);
-        let out = run(document, BeatmakerAction::SetTarget { genre: "dubstep".into(), fader_min_rpm: 16.0, fader_max_rpm: 90.0 });
+        let out = run(
+            document,
+            BeatmakerAction::SetTarget {
+                genre: "dubstep".into(),
+                fader_min_rpm: 16.0,
+                fader_max_rpm: 90.0,
+                rung_fits: Vec::new(),
+            },
+        );
         assert!(out.changed);
         let target = out.document.target.clone().expect("a target");
         assert!((target.rung - 1.0 / 3.0).abs() < 1e-9);
 
-        let out = run(out.document, BeatmakerAction::LockRing { id: "s1".into(), score: ring(64_000, 0.9, 0.4), rung: None, rpm: None, step_kind: None, turns: None });
+        let out = run(out.document, BeatmakerAction::LockRing { id: "s1".into(), score: ring(64_000, 0.9, 0.4), rung: None, rpm: None, step_kind: None, turns: None, needles: None });
         assert!(out.changed);
         assert_eq!(out.document.steps.len(), 1);
         assert_eq!(out.document.steps[0].rung, target.rung);
@@ -447,7 +561,7 @@ mod tests {
         assert_ne!(proposal.start_frame, 64_000, "never the ring just taken");
         assert!(proposal.reason.contains("fit"));
 
-        let out = run(out.document, BeatmakerAction::TakeProposal { id: "s2".into(), score: ring(proposal.start_frame, 0.8, 0.3) });
+        let out = run(out.document, BeatmakerAction::TakeProposal { id: "s2".into(), score: ring(proposal.start_frame, 0.8, 0.3), needles: None });
         assert!(out.changed);
         assert_eq!(out.document.steps.len(), 2);
         assert!(out.document.proposal.is_none(), "a taken proposal is spent");
@@ -467,6 +581,29 @@ mod tests {
         assert_eq!(bar.beds.len(), 1);
         assert_eq!(bar.performance.events.iter().filter(|e| e.event_type.name() == "locked-groove").count(), 1);
         assert!(crate::scratch_performance_schema::normalize_scratch_performance(bar.performance, 48_000.0, 48_000.0).is_ok());
+
+        // GLIDE, SWING and THREE NEEDLES are the step's own, and each is
+        // held inside what a step can carry.
+        let out = run(out.document, BeatmakerAction::SetStepTurns { id: "s1".into(), turns: 4 });
+        let out = run(out.document, BeatmakerAction::SetStepGlide { id: "s1".into(), glide: 99 });
+        assert_eq!(out.document.steps[0].glide, 4, "a glide cannot outrun its step");
+        let out = run(out.document, BeatmakerAction::SetStepTurns { id: "s1".into(), turns: 2 });
+        assert_eq!(out.document.steps[0].glide, 2, "shortening the step shortens the glide");
+        let out = run(out.document, BeatmakerAction::SetStepSwing { id: "s1".into(), swing: 9.0 });
+        assert!((out.document.steps[0].swing - needle_fit::SWING_TURNS).abs() < 1e-9);
+        assert!(out.document.steps[0].needles, "a step is laid with the heads out");
+        let out = run(out.document, BeatmakerAction::SetStepNeedles { id: "s1".into(), needles: false });
+        assert!(!out.document.steps[0].needles);
+        let bare = document_to_performance(&out.document, ScratchPerformanceWorld::default(), 48_000.0, 45.0, "bare", "BARE");
+        let vfx = bare.performance.events.iter().find(|e| e.event_type.name() == "vinyl-vfx").unwrap();
+        assert_eq!(vfx.scene, Some(0), "the heads stay in when the room had them in");
+
+        // What is kept beside a take is the bar, not the working state.
+        let mut working = out.document.clone();
+        working.side = vec![ring(1, 0.5, 0.5); 3];
+        let kept = working.kept();
+        assert!(kept.side.is_empty() && kept.proposal.is_none());
+        assert_eq!(kept.steps, working.steps);
 
         let out = run(out.document, BeatmakerAction::RemoveStep { id: "s1".into() });
         assert_eq!(out.document.steps.len(), 1);

@@ -47,8 +47,18 @@ pub const RUNGS: [f64; 6] = [
 pub const NEAR_HEAD_GAIN: f64 = 0.52 * 0.58;
 pub const FAR_HEAD_GAIN: f64 = 0.52 * 0.42;
 
+/// The rate the reference measured at, and the rate every envelope is read
+/// at whatever the deck is running. The flux window is 1024 samples on a
+/// 128 hop *there*; scaling that up to the deck's 48 kHz rounded the window
+/// to 4096 samples — 85 ms against the reference's 46 ms, a different
+/// measurement wearing the same name and a different fit for every ring. So
+/// the tune is decimated to the reference's rate first and the envelope is
+/// the reference's at any input rate.
+pub const REFERENCE_RATE: f64 = 22_050.0;
+const REFERENCE_HOP: usize = 128;
+const REFERENCE_WINDOW: usize = 1024;
 /// The envelope's frame rate the reference read at: 22 050 / 128.
-pub const ENVELOPE_FPS: f64 = 22_050.0 / 128.0;
+pub const ENVELOPE_FPS: f64 = REFERENCE_RATE / REFERENCE_HOP as f64;
 /// A tooth's half-width, the width of a hit.
 const TOOTH_HALF_SECONDS: f64 = 0.03;
 const TEMPO_MIN_BPM: f64 = 60.0;
@@ -62,20 +72,51 @@ pub const FLIP_THRESHOLD: f64 = 0.1;
 
 // MARK: The onset envelope
 
+/// Band-limited decimation to `REFERENCE_RATE`, so a tune recorded at any
+/// rate is measured by the reference's own window. A box average the width
+/// of the ratio is the anti-alias — without it the deck's top octave folds
+/// down into the flux and every onset reads a little louder than it is —
+/// and the read between input samples is linear.
+fn at_reference_rate(samples: &[f32], sample_rate: f64) -> Vec<f32> {
+    let ratio = sample_rate / REFERENCE_RATE;
+    if (ratio - 1.0).abs() < 1e-9 {
+        return samples.to_vec();
+    }
+    let out_len = ((samples.len() as f64 / ratio).floor() as usize).max(1);
+    let half = ((ratio - 1.0).max(0.0) * 0.5).round() as usize;
+    (0..out_len)
+        .map(|index| {
+            let centre = index as f64 * ratio;
+            let low = centre.floor() as usize;
+            let fraction = centre - low as f64;
+            let read = |at: usize| f64::from(samples.get(at.min(samples.len() - 1)).copied().unwrap_or(0.0));
+            let interpolated = read(low) * (1.0 - fraction) + read(low + 1) * fraction;
+            if half == 0 {
+                return interpolated as f32;
+            }
+            let from = low.saturating_sub(half);
+            let to = (low + half + 1).min(samples.len());
+            let sum: f64 = (from..to).map(read).sum();
+            (sum / (to - from) as f64) as f32
+        })
+        .collect()
+}
+
 /// The reference's onset envelope and its frame rate.
 ///
-/// Spectral flux: a Hann window of `window` samples every `hop`, the
+/// Spectral flux: a Hann window of 1024 samples every 128 at 22.05 kHz, the
 /// magnitude spectrum compressed as `ln(1 + 50·mag)`, the positive
 /// differences from the previous frame summed, then the whole envelope
-/// standardised (zero mean, unit deviation). The hop scales with the
-/// sample rate so the frame rate stays the reference's ~172 fps.
+/// standardised (zero mean, unit deviation). The tune is brought to the
+/// reference's rate first, so the frame rate is `ENVELOPE_FPS` whatever
+/// came in.
 pub fn onset_envelope(samples: &[f32], sample_rate: f64) -> (Vec<f32>, f64) {
     if samples.is_empty() || !sample_rate.is_finite() || sample_rate <= 0.0 {
         return (Vec::new(), ENVELOPE_FPS);
     }
-    let hop = ((sample_rate / ENVELOPE_FPS).round() as usize).max(1);
-    let window = (hop * 8).next_power_of_two().max(64);
-    let fps = sample_rate / hop as f64;
+    let samples = at_reference_rate(samples, sample_rate);
+    let samples = samples.as_slice();
+    let (hop, window, fps) = (REFERENCE_HOP, REFERENCE_WINDOW, ENVELOPE_FPS);
     if samples.len() < window + hop {
         return (Vec::new(), fps);
     }
@@ -270,6 +311,31 @@ pub fn head_convolved_autocorrelation(acf: &[f64], fps: f64, head_delay_seconds:
 
 // MARK: The scores
 
+/// How far a step may be shifted off its seam, either way, in turns.
+pub const SWING_TURNS: f64 = 1.0 / 16.0;
+
+/// The seam walk: `beats_per_turn` as `p/q` in lowest terms, so a locked
+/// ring closes on the bar after `q` turns. A 2.4-beat ring is `12/5` — five
+/// turns, three bars — and a room that does not say so leaves the person
+/// wondering why the loop keeps arriving early.
+///
+/// The seam has to be a seam in `beats_per_turn` itself, not in the sum of
+/// `q` of them, so the tolerance grows with `q`: a measured tempo is not a
+/// rational number, and a loose enough test lets any tune close on any
+/// turn. Nothing above `maximum_turns` is a seam the bar can hold.
+const SEAM_BEATS_TOLERANCE: f64 = 0.002;
+
+pub fn seam(beats_per_turn: f64, maximum_turns: u32) -> Option<(u32, u32)> {
+    if !beats_per_turn.is_finite() || beats_per_turn <= 0.0 {
+        return None;
+    }
+    (1..=maximum_turns.max(1)).find_map(|q| {
+        let p = beats_per_turn * f64::from(q);
+        ((p - p.round()).abs() < SEAM_BEATS_TOLERANCE * f64::from(q) && p.round() >= 1.0)
+            .then(|| (p.round() as u32, q))
+    })
+}
+
 pub fn beats_per_turn(bpm: f64, cut_rpm: f64) -> f64 {
     if !bpm.is_finite() || !cut_rpm.is_finite() || cut_rpm <= 0.0 {
         return 0.0;
@@ -418,7 +484,14 @@ pub fn ring_score(
         phase += rung;
     }
     let mass: f64 = comb.iter().sum::<f64>().max(1.0);
-    let three_step = turn.iter().zip(comb.iter()).map(|(a, b)| a * b).sum::<f64>() / mass;
+    // The reference's own quantity — the standardised turn dotted with the
+    // comb over the comb's mass — bounded to the range a fit is read in. A
+    // turn whose whole energy sits inside the teeth runs past one (a ring
+    // read 1.18 in the room, under a lamp that only draws to one), and a
+    // proposal line that disagrees with its own lamp is worse than a
+    // saturated number. Clamped rather than cosine-normalised so the value
+    // stays the reference script's, which the AFTER DARK fixture holds.
+    let three_step = (turn.iter().zip(comb.iter()).map(|(a, b)| a * b).sum::<f64>() / mass).clamp(-1.0, 1.0);
     let shift = |by: f64| -> Vec<f64> {
         let offset = ((by * length as f64).round() as usize) % length;
         (0..length).map(|index| turn[(index + length - offset) % length]).collect()
@@ -469,10 +542,17 @@ pub fn phase_scan(
 #[serde(rename_all = "camelCase")]
 pub struct Reach {
     pub genre: String,
-    /// The RPM that lands the genre's felt tempo, inside the fader.
+    /// The RPM that lands the genre, inside the fader.
     pub rpm: f64,
     pub rung: f64,
+    /// The tune's own beat at that RPM: what a counter would count.
     pub lands_bpm: f64,
+    /// What the body feels: `lands_bpm × octave`.
+    pub felt_bpm: f64,
+    /// The tempo octave the landing is read in — ½ (half-time), 1, or 2.
+    pub octave: f64,
+    /// Which of the genre's two zones the landing sits in.
+    pub zone: String,
     /// The pulse the rung adds at that RPM.
     pub adds_bpm: f64,
     /// What the move costs the pitch.
@@ -481,10 +561,18 @@ pub struct Reach {
     pub feel: String,
 }
 
+/// A genre is two tempo zones, not one number. A tune can be *counted* in
+/// one and *felt* in the other an octave away — dubstep is counted at 140
+/// and felt at 70 — and a record can be landed in either by the same move.
+/// Reading one felt number only, as this table first did, sent a 119.8 BPM
+/// record to 26.3 RPM to make a 70: nearly an octave down, when 52.6 RPM
+/// lands the same music counted.
 struct Genre {
     name: &'static str,
-    /// The tempo the tune's own beat should land on.
-    felt_bpm: f64,
+    /// Where the music is counted, low and high.
+    counted: (f64, f64),
+    /// Where the body feels it, low and high.
+    felt: (f64, f64),
     /// The fraction of a beat the near head should stand at for the feel,
     /// the alternatives it may take, and whether the feel wants the heads
     /// on the grid (lock) or off it (flip).
@@ -493,12 +581,18 @@ struct Genre {
 }
 
 const GENRES: [Genre; 5] = [
-    Genre { name: "dubstep", felt_bpm: 70.0, wants: &[2.0 / 3.0, 4.0 / 5.0], feel: "flip" },
-    Genre { name: "dub", felt_bpm: 75.0, wants: &[0.5], feel: "lock" },
-    Genre { name: "house", felt_bpm: 124.0, wants: &[0.5], feel: "lock" },
-    Genre { name: "footwork", felt_bpm: 160.0, wants: &[2.0 / 3.0], feel: "flip" },
-    Genre { name: "jungle", felt_bpm: 170.0, wants: &[0.25], feel: "lock" },
+    Genre { name: "dubstep", counted: (138.0, 142.0), felt: (69.0, 71.0), wants: &[2.0 / 3.0, 4.0 / 5.0], feel: "flip" },
+    Genre { name: "dub", counted: (70.0, 80.0), felt: (70.0, 80.0), wants: &[0.5], feel: "lock" },
+    Genre { name: "house", counted: (120.0, 128.0), felt: (120.0, 128.0), wants: &[0.5], feel: "lock" },
+    Genre { name: "footwork", counted: (158.0, 162.0), felt: (79.0, 81.0), wants: &[2.0 / 3.0], feel: "flip" },
+    Genre { name: "jungle", counted: (165.0, 175.0), felt: (82.5, 87.5), wants: &[0.25], feel: "lock" },
 ];
+
+/// The tempo octaves a landing may be read in: half-time, straight, and
+/// double-time. A tune at 80 is a 160 and a 40 at once, and which of them
+/// the room names is the difference between a sensible move and a fader
+/// pinned at its bottom stop.
+const OCTAVES: [f64; 3] = [0.5, 1.0, 2.0];
 
 /// A number for a chip, to nine places: `0.8 - 0.8` off a rung times a
 /// beat count is `1e-16`, and a score of one must read as one after it
@@ -507,13 +601,37 @@ fn tidy(value: f64) -> f64 {
     if value.is_finite() { (value * 1e9).round() / 1e9 } else { value }
 }
 
-/// Where each genre is from here: the RPM that lands its felt tempo
-/// (clamped to the fader), the rung whose head stands nearest the feel's
-/// fraction of a beat, and a score that is the tempo's closeness times the
-/// rung's fit. Arithmetic only — a rung's fit on this particular tune is
-/// `rung_fits`' business — so a chip can say what it will do before the
-/// needle drops.
-pub fn reach(bpm: f64, cut_rpm: f64, fader_min_rpm: f64, fader_max_rpm: f64) -> Vec<Reach> {
+/// How near a landing sits to a zone: one inside it, falling away outside
+/// on a log scale so a quarter above and a quarter below cost the same.
+fn zone_closeness(value: f64, (low, high): (f64, f64)) -> f64 {
+    if !value.is_finite() || value <= 0.0 {
+        return 0.0;
+    }
+    let outside = if value < low { (low / value).ln() } else if value > high { (value / high).ln() } else { 0.0 };
+    (1.0 - outside / (1.25_f64).ln()).clamp(0.0, 1.0)
+}
+
+/// Where each genre is from here.
+///
+/// Every way of landing it is tried — the tune's beat into the counted
+/// zone and into the felt zone, each read half-time, straight and
+/// double-time — the RPM each would need is clamped to the fader, and the
+/// one that actually lands in a zone for the least pitch is taken. Ties
+/// inside a zone go to the smallest move, because a record that can reach
+/// a tempo two ways should reach it the way that costs its bass least.
+///
+/// The rung is the one whose near head stands nearest the feel's fraction
+/// of a beat *and* fits this tune: `rung_fits` measured off the record's
+/// own envelope decides between rungs the arithmetic likes equally. Pass
+/// an empty slice before the record has been sensed and the chip falls
+/// back to arithmetic alone.
+pub fn reach(
+    bpm: f64,
+    cut_rpm: f64,
+    fader_min_rpm: f64,
+    fader_max_rpm: f64,
+    rung_fits: &[RungFit],
+) -> Vec<Reach> {
     let beats = beats_per_turn(bpm, cut_rpm);
     if beats <= 0.0 {
         return Vec::new();
@@ -522,27 +640,62 @@ pub fn reach(bpm: f64, cut_rpm: f64, fader_min_rpm: f64, fader_max_rpm: f64) -> 
     GENRES
         .iter()
         .map(|genre| {
-            let wanted_rpm = cut_rpm * genre.felt_bpm / bpm;
-            let rpm = wanted_rpm.clamp(fader_min, fader_max);
-            let lands = bpm * rpm / cut_rpm;
-            let closeness = (1.0 - (lands / genre.felt_bpm).ln().abs() / (1.25_f64).ln()).clamp(0.0, 1.0);
+            // The rung first: the feel's fraction of a beat, weighted by
+            // what the tune actually does on each rung.
+            let measured = measured_fits(rung_fits, genre.feel);
             let (rung, fit) = RUNGS
                 .iter()
-                .map(|&rung| {
+                .enumerate()
+                .map(|(index, &rung)| {
                     let head = rung * beats;
-                    let fit = genre
+                    let wanted = genre
                         .wants
                         .iter()
                         .map(|&want| (1.0 - (head - want).abs() / want).clamp(0.0, 1.0))
                         .fold(0.0, f64::max);
-                    (rung, fit)
+                    (rung, wanted * measured[index])
                 })
                 .fold((RUNGS[0], -1.0), |best, candidate| if candidate.1 > best.1 { candidate } else { best });
+
+            // Then the landing: every zone in every octave, the cheapest
+            // move that reaches one.
+            let mut best: Option<(f64, f64, f64, &'static str, f64)> = None; // rpm, octave, closeness, zone, cents
+            for (name, zone) in [("counted", genre.counted), ("felt", genre.felt)] {
+                let centre = (zone.0 * zone.1).sqrt();
+                for octave in OCTAVES {
+                    let rpm = (cut_rpm * centre / (octave * bpm)).clamp(fader_min, fader_max);
+                    let lands = bpm * rpm / cut_rpm;
+                    let closeness = zone_closeness(lands * octave, zone);
+                    let cents = (1200.0 * (rpm / cut_rpm).log2()).abs();
+                    let better = match best {
+                        None => true,
+                        // Inside a zone beats near it; inside, the smallest
+                        // move wins; outside, the nearest landing does.
+                        Some((_, _, top, _, top_cents)) => {
+                            if (closeness >= 1.0) != (top >= 1.0) {
+                                closeness >= 1.0
+                            } else if closeness >= 1.0 {
+                                cents < top_cents
+                            } else {
+                                closeness > top
+                            }
+                        }
+                    };
+                    if better {
+                        best = Some((rpm, octave, closeness, name, cents));
+                    }
+                }
+            }
+            let (rpm, octave, closeness, zone, _) = best.unwrap_or((cut_rpm, 1.0, 0.0, "counted", 0.0));
+            let lands = bpm * rpm / cut_rpm;
             Reach {
                 genre: genre.name.to_owned(),
                 rpm: tidy(rpm),
                 rung,
                 lands_bpm: tidy(lands),
+                felt_bpm: tidy(lands * octave),
+                octave,
+                zone: zone.to_owned(),
                 adds_bpm: tidy(rpm / rung),
                 sub_cents: tidy(1200.0 * (rpm / cut_rpm).log2()),
                 score: tidy(closeness * fit),
@@ -550,6 +703,28 @@ pub fn reach(bpm: f64, cut_rpm: f64, fader_min_rpm: f64, fader_max_rpm: f64) -> 
             }
         })
         .collect()
+}
+
+/// Each rung's measured standing on this tune for a feel, scaled against
+/// the best rung so the weight is free of the quantity's own units: the
+/// rung the record likes most reads one, a rung it does nothing on reads a
+/// half. Unmeasured — no envelope yet — every rung reads one and the
+/// arithmetic decides alone.
+fn measured_fits(rung_fits: &[RungFit], feel: &str) -> [f64; RUNGS.len()] {
+    let mut weights = [1.0; RUNGS.len()];
+    if rung_fits.is_empty() {
+        return weights;
+    }
+    let value = |fit: &RungFit| if feel == "flip" { fit.flip } else { fit.lock };
+    let peak = rung_fits.iter().map(value).fold(0.0_f64, f64::max);
+    if !(peak > 0.0) {
+        return weights;
+    }
+    for (index, rung) in RUNGS.iter().enumerate() {
+        let found = rung_fits.iter().find(|fit| (fit.rung - rung).abs() < 1e-9);
+        weights[index] = 0.5 + 0.5 * found.map_or(0.0, |fit| (value(fit) / peak).clamp(0.0, 1.0));
+    }
+    weights
 }
 
 // MARK: Proposals
@@ -575,10 +750,33 @@ pub struct ProposalContext {
 /// A ring reads as found at and above this three-step fit.
 pub const FOUND_THRESHOLD: f64 = 0.5;
 
+/// Two ring starts closer than this fraction of a turn are the same ring.
+///
+/// A ring start is not an exact number anywhere it matters. The side is
+/// swept a thirty-second of a turn at a time, so the ring a thirty-second
+/// along is the same music heard a hair early; and the engine answers a
+/// lock with the frame it actually landed on, not the frame it was asked
+/// for. Compared exactly, the room offered a ring it had just laid as a
+/// new one and the bar filled with the same ring twice.
+pub const RING_IDENTITY_TURNS: f64 = 1.0 / 32.0;
+
+/// Whether two ring starts name the same ring.
+pub fn same_ring(left: u64, right: u64, frames_per_turn: f64) -> bool {
+    let tolerance = if frames_per_turn.is_finite() && frames_per_turn > 0.0 {
+        (frames_per_turn * RING_IDENTITY_TURNS).max(1.0)
+    } else {
+        1.0
+    };
+    (left as f64 - right as f64).abs() <= tolerance
+}
+
 /// The next platter step, from the side's ring scores: within sixteen
 /// turns of the needle, a drop (dense) on odd steps and a skank (sparse)
-/// on even ones where one is found, else the best fit of any kind, and
-/// never the ring just taken unless nothing else clears `FOUND_THRESHOLD`.
+/// on even ones where one is found, else the best fit of any kind. A ring
+/// already in the bar is passed over while anything unused clears
+/// `FOUND_THRESHOLD`, and the ring just taken is never offered back unless
+/// nothing else clears it at all. Sameness is `same_ring`, not an exact
+/// frame.
 pub fn propose_next_step(
     side: &[RingScore],
     steps_so_far: &[StepProposal],
@@ -599,22 +797,36 @@ pub fn propose_next_step(
     densities.sort_by(|left, right| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal));
     let median = densities[densities.len() / 2];
     let want_drop = steps_so_far.len() % 2 == 0;
-    let last_taken = steps_so_far.last().map(|step| step.start_frame);
+    let turn = context.frames_per_turn;
     let kind_of = |ring: &RingScore| if ring.onset_density >= median { "drop" } else { "skank" };
     let by_fit = |left: &&RingScore, right: &&RingScore| {
         left.three_step.partial_cmp(&right.three_step).unwrap_or(std::cmp::Ordering::Equal)
     };
-    let not_last = |ring: &&RingScore| Some(ring.start_frame) != last_taken;
-    // The wanted kind, where one clears the found threshold; else the best
-    // fit of any kind; else, when nothing else clears it, the ring just
-    // taken may come round again.
+    let unused = |ring: &&RingScore| {
+        !steps_so_far.iter().any(|step| same_ring(ring.start_frame, step.start_frame, turn))
+    };
+    let not_last = |ring: &&RingScore| {
+        steps_so_far.last().is_none_or(|step| !same_ring(ring.start_frame, step.start_frame, turn))
+    };
+    // The wanted kind among rings the bar has not used, where one clears
+    // the found threshold; then the best unused fit; then the best fit that
+    // is at least not the ring just taken; and only if nothing at all
+    // clears the threshold may the ring just taken come round again.
     let wanted = candidates
         .iter()
         .copied()
-        .filter(not_last)
+        .filter(unused)
         .filter(|ring| (kind_of(ring) == "drop") == want_drop && ring.three_step >= FOUND_THRESHOLD)
         .max_by(by_fit);
-    let chosen = match wanted.or_else(|| candidates.iter().copied().filter(not_last).max_by(by_fit)) {
+    let fallback = || {
+        candidates
+            .iter()
+            .copied()
+            .filter(unused)
+            .max_by(by_fit)
+            .or_else(|| candidates.iter().copied().filter(not_last).max_by(by_fit))
+    };
+    let chosen = match wanted.or_else(fallback) {
         Some(ring) if ring.three_step >= FOUND_THRESHOLD => ring,
         other => candidates.iter().copied().max_by(by_fit).or(other)?,
     };
@@ -650,19 +862,51 @@ pub struct Step {
     pub rung: f64,
     pub rpm: f64,
     pub turns: u32,
+    /// The ring shifted off the seam, in turns, within `SWING_TURNS`: the
+    /// late snare a straight grid cannot play.
+    #[serde(default)]
+    pub swing: f64,
+    /// Whether the heads stand behind the needle for this step.
+    ///
+    /// The rung is the step's whatever the answer, so turning the heads off
+    /// and on again does not lose it — but a bar laid with THREE NEEDLES off
+    /// must replay with them off. The room used to compile the scene on
+    /// regardless, so a take sounded like a room nobody had been sitting in.
+    #[serde(default = "yes")]
+    pub needles: bool,
+    /// How many of this step's turns the motor is given to reach its RPM.
+    ///
+    /// Zero is a cut — the speed changes on the seam, which is what the
+    /// replay and the offline render do with a lone `pitch` event. Above
+    /// zero the compile writes the glide out as a ramp of `pitch` events
+    /// across those turns, so the tear a real motor makes is in the log
+    /// and both paths hear the same one. It is never hidden: a bar that
+    /// glides says so, step by step.
+    #[serde(default)]
+    pub glide: u32,
 }
 
 /// A bed: a ring the room plays as a voice under the platter, and the
-/// offline render mixes in as a one-ring log of its own.
+/// offline render mixes in as a log of its own laid at `at_frame`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Bed {
     pub ring_start_frame: u64,
     pub rung: f64,
     pub rpm: f64,
+    /// The bed's own loop length, in turns: a 2.4-beat ring held for three
+    /// turns is a different voice from the same ring held for one.
     pub turns: u32,
+    /// Whether the heads stand behind the needle for this voice.
+    pub needles: bool,
     /// Where in the bar the bed starts, in output frames.
     pub at_frame: u64,
+    /// How long the bed runs before the bar ends, in output frames: what a
+    /// mix has to fill by looping the bed's own length.
+    pub frames: u64,
+    /// The gain the bed is laid at, so a stack of voices under the platter
+    /// cannot sum past the platter's own level.
+    pub gain: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -685,6 +929,10 @@ pub fn rung_index(rung: f64) -> usize {
 /// ladder as `ceil(amount × 6)`, so each rung's centre is `(i + ½) / 6`.
 pub fn rung_amount(rung: f64) -> f64 {
     (rung_index(rung) as f64 + 0.5) / RUNGS.len() as f64
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn event(kind: ScratchPerformanceEventType, frame_offset: i64) -> ScratchPerformanceEvent {
@@ -710,10 +958,47 @@ fn event(kind: ScratchPerformanceEventType, frame_offset: i64) -> ScratchPerform
     }
 }
 
+/// The seconds a platter takes over `turns` turns while its motor glides
+/// from `from_rpm` to `to_rpm` across the first `glide_turns` of them.
+///
+/// Speed linear in turns — `rpm(θ) = r₀ + (r₁ − r₀)·θ/g` — integrates in
+/// closed form, because `dt = 60·dθ/rpm(θ)`:
+///
+/// `t(θ) = 60·g/(r₁ − r₀) · ln(rpm(θ)/r₀)`, and `60·θ/r₀` when the speed
+/// does not change. Turns after the glide run at `r₁`. This is the whole
+/// reason a step's length is not `turns × 60/rpm`: at the new speed for
+/// the whole step, every seam after an RPM change lands early.
+pub fn step_seconds(from_rpm: f64, to_rpm: f64, glide_turns: f64, turns: f64) -> f64 {
+    let (from_rpm, to_rpm) = (from_rpm.max(1e-6), to_rpm.max(1e-6));
+    let turns = turns.max(0.0);
+    let glide = glide_turns.max(0.0).min(turns);
+    let ramp = if glide <= 0.0 {
+        0.0
+    } else {
+        let span = to_rpm - from_rpm;
+        if span.abs() < 1e-9 {
+            glide * 60.0 / from_rpm
+        } else {
+            let at = from_rpm + span * glide / glide_turns.max(glide);
+            60.0 * glide_turns.max(glide) / span * (at / from_rpm).ln()
+        }
+    };
+    ramp + (turns - glide) * 60.0 / to_rpm
+}
+
+/// How often the glide's ramp is written down: eight `pitch` events a
+/// turn, enough for the ear to hear one speed become another rather than
+/// one speed replace another, and few enough that a sixteen-turn glide is
+/// still a short log.
+const GLIDE_EVENTS_PER_TURN: f64 = 8.0;
+const GLIDE_EVENTS_MAXIMUM: usize = 128;
+
 /// The bar as a take: the platter steps become a schema-5 performance
 /// with no gestures — a `locked-groove` at each turn boundary, a `pitch`
-/// where the RPM changes, a `vinyl-vfx` where the rung does — and the bed
-/// steps come back beside it for the room to play as voices.
+/// where the RPM changes (a ramp of them where the step glides), a
+/// `vinyl-vfx` where the rung does — and the bed steps come back beside
+/// it, each with where it starts, how long it runs and the gain it is laid
+/// at, for the room to play as voices and the offline mix to lay under.
 pub fn steps_to_performance(
     steps: &[Step],
     world: ScratchPerformanceWorld,
@@ -727,53 +1012,109 @@ pub fn steps_to_performance(
     let platter: Vec<&Step> = steps.iter().filter(|step| step.kind == StepKind::Platter).collect();
     let first = platter.first().copied();
     let mut events = Vec::new();
-    let mut beds = Vec::new();
+    // Beds are laid out after the platter, because a bed's length is
+    // whatever is left of the bar and the bar's length is not known until
+    // the last platter step has been timed.
+    let mut pending_beds: Vec<(Bed, f64)> = Vec::new();
     let mut offset = 0.0_f64;
     let mut last_rpm: Option<f64> = None;
-    let mut last_rung: Option<usize> = None;
+    let mut last_scene: Option<(u32, usize)> = None;
     let mut bed_cursor = 0.0_f64;
     for step in steps {
         if step.kind == StepKind::Bed {
-            beds.push(Bed {
-                ring_start_frame: step.ring_start_frame,
-                rung: step.rung,
-                rpm: step.rpm,
-                turns: step.turns.max(1),
-                at_frame: bed_cursor.round() as u64,
-            });
+            pending_beds.push((
+                Bed {
+                    ring_start_frame: step.ring_start_frame,
+                    rung: step.rung,
+                    rpm: if step.rpm.is_finite() && step.rpm > 0.0 { step.rpm } else { native_rpm },
+                    turns: step.turns.max(1),
+                    needles: step.needles,
+                    at_frame: bed_cursor.round() as u64,
+                    frames: 0,
+                    gain: 1.0,
+                },
+                bed_cursor,
+            ));
             continue;
         }
         let rpm = if step.rpm.is_finite() && step.rpm > 0.0 { step.rpm } else { native_rpm };
+        let turns = f64::from(step.turns.max(1));
+        let from_rpm = last_rpm.unwrap_or(rpm);
+        // A glide only means anything when there is a speed to leave.
+        let glide = if (from_rpm - rpm).abs() > 1e-9 { f64::from(step.glide).min(turns) } else { 0.0 };
         let at = offset.round() as i64;
         let mut lock = event(ScratchPerformanceEventType::LockedGroove, at);
         lock.active = Some(true);
-        lock.position_frames = Some(step.ring_start_frame as f64);
+        // Swing moves where the ring is *read from*, not when the step
+        // starts: the seam stays on the grid and the music inside it
+        // arrives late.
+        let source_turn = sample_rate * 60.0 / native_rpm;
+        let swung = step.swing.clamp(-SWING_TURNS, SWING_TURNS) * source_turn;
+        lock.position_frames = Some((step.ring_start_frame as f64 + swung).max(0.0));
         events.push(lock);
         if last_rpm.is_none_or(|previous| (previous - rpm).abs() > 1e-9) {
-            let mut pitch = event(ScratchPerformanceEventType::Pitch, at);
-            pitch.value = Some(rpm);
-            events.push(pitch);
+            if glide > 0.0 {
+                // The ramp, written down: the speed at each waypoint and
+                // the frame the platter reaches it, both from the same
+                // integral the step's own length comes from.
+                let count = ((glide * GLIDE_EVENTS_PER_TURN).ceil() as usize).clamp(1, GLIDE_EVENTS_MAXIMUM);
+                for waypoint in 1..=count {
+                    let reached = glide * waypoint as f64 / count as f64;
+                    let mut pitch = event(
+                        ScratchPerformanceEventType::Pitch,
+                        (offset + step_seconds(from_rpm, rpm, glide, reached) * sample_rate).round() as i64,
+                    );
+                    pitch.value = Some(from_rpm + (rpm - from_rpm) * reached / glide);
+                    events.push(pitch);
+                }
+            } else {
+                let mut pitch = event(ScratchPerformanceEventType::Pitch, at);
+                pitch.value = Some(rpm);
+                events.push(pitch);
+            }
             last_rpm = Some(rpm);
         }
-        let index = rung_index(step.rung);
-        if last_rung != Some(index) {
+        // THREE NEEDLES is the step's own: scene 2 at the rung's amount
+        // when the heads are out, and the engine's off scene when they are
+        // not.
+        let scene = if step.needles { (2, rung_index(step.rung)) } else { (0, 0) };
+        if last_scene != Some(scene) {
             let mut vfx = event(ScratchPerformanceEventType::VinylVfx, at);
-            vfx.scene = Some(2);
-            vfx.value = Some(rung_amount(step.rung));
+            vfx.scene = Some(scene.0);
+            vfx.value = Some(if step.needles { rung_amount(step.rung) } else { 1.0 });
             events.push(vfx);
-            last_rung = Some(index);
+            last_scene = Some(scene);
         }
-        let frames_per_turn = sample_rate * 60.0 / rpm;
-        offset += frames_per_turn * f64::from(step.turns.max(1));
+        offset += step_seconds(from_rpm, rpm, glide, turns) * sample_rate;
         bed_cursor = offset;
     }
+    // A glide's waypoints are written inside their step, so the vector is
+    // not in frame order once one has been laid. The schema wants it in
+    // order, and a stable sort keeps a step's lock ahead of the pitch that
+    // shares its frame.
+    events.sort_by_key(|event| event.frame_offset);
     let duration_frames = offset.round() as i64;
+    // Each bed runs from where it was laid to the end of the bar, and the
+    // stack is levelled so voices under the platter cannot sum past it: a
+    // bed's own render is already at full scale, and four of them summed
+    // at unity clip.
+    let voices = pending_beds.len().max(1) as f64;
+    let gain = 1.0 / voices.sqrt();
+    let beds: Vec<Bed> = pending_beds
+        .into_iter()
+        .map(|(bed, at)| Bed { frames: (offset - at).max(0.0).round() as u64, gain: tidy(gain), ..bed })
+        .collect();
     let first_rpm = first.map_or(native_rpm, |step| if step.rpm.is_finite() && step.rpm > 0.0 { step.rpm } else { native_rpm });
     let first_ring = first.map_or(0.0, |step| step.ring_start_frame as f64);
     let mut world = world;
     world.locked_groove_start = first_ring;
-    world.vfx_scene = 2;
-    world.vfx_amount = first.map_or(rung_amount(RUNGS[4]), |step| rung_amount(step.rung));
+    let heads_out = first.is_none_or(|step| step.needles);
+    world.vfx_scene = if heads_out { 2 } else { 0 };
+    world.vfx_amount = if heads_out {
+        first.map_or(rung_amount(RUNGS[4]), |step| rung_amount(step.rung))
+    } else {
+        1.0
+    };
     let performance = ScratchPerformance {
         id: id.to_owned(),
         schema_version: schema::SCHEMA_VERSION,
@@ -834,13 +1175,20 @@ mod tests {
 
     /// A click train: `bpm` clicks a minute, `seconds` long, at 22.05 kHz.
     fn clicks(bpm: f64, seconds: f64) -> Vec<f32> {
-        let mut out = vec![0.0_f32; (seconds * SR) as usize];
-        let period = SR * 60.0 / bpm;
+        clicks_at(bpm, seconds, SR)
+    }
+
+    /// The same train at any rate, the click the same length in *seconds*
+    /// so the two rates carry the same music and not the same sample count.
+    fn clicks_at(bpm: f64, seconds: f64, sample_rate: f64) -> Vec<f32> {
+        let mut out = vec![0.0_f32; (seconds * sample_rate) as usize];
+        let period = sample_rate * 60.0 / bpm;
+        let width = ((64.0 / SR) * sample_rate).round() as usize;
         let mut at = 0.0;
-        while (at as usize) + 64 < out.len() {
+        while (at as usize) + width < out.len() {
             let start = at as usize;
-            for (index, sample) in out[start..start + 64].iter_mut().enumerate() {
-                *sample = (1.0 - index as f32 / 64.0) * if index % 2 == 0 { 0.8 } else { -0.8 };
+            for (index, sample) in out[start..start + width].iter_mut().enumerate() {
+                *sample = (1.0 - index as f32 / width as f32) * if index % 2 == 0 { 0.8 } else { -0.8 };
             }
             at += period;
         }
@@ -1001,20 +1349,209 @@ mod tests {
     }
 
     #[test]
-    fn reach_lands_the_zone_and_names_the_rung() {
-        let reaches = reach(108.0, 45.0, 16.0, 90.0);
+    fn reach_lands_the_zone_in_the_nearest_octave_and_names_the_rung() {
+        let reaches = reach(108.0, 45.0, 16.0, 90.0, &[]);
         assert_eq!(reaches.len(), 5);
         let dubstep = reaches.iter().find(|r| r.genre == "dubstep").unwrap();
-        assert!((dubstep.rpm - 29.17).abs() < 0.05, "dubstep at {}", dubstep.rpm);
-        assert!((dubstep.lands_bpm - 70.0).abs() < 0.1);
+        // Counted at 140 is a smaller move than felt at 70, and it is the
+        // same music: the room takes the smaller one.
+        assert!((dubstep.lands_bpm - 140.0).abs() < 0.5, "dubstep lands {}", dubstep.lands_bpm);
+        assert_eq!(dubstep.octave, 1.0);
+        assert_eq!(dubstep.zone, "counted");
+        assert!(dubstep.sub_cents.abs() < 500.0, "dubstep costs {} cents", dubstep.sub_cents);
         assert!((dubstep.rung - 1.0 / 3.0).abs() < 1e-9, "dubstep's rung {}", dubstep.rung);
-        assert!(dubstep.sub_cents < -700.0);
         let house = reaches.iter().find(|r| r.genre == "house").unwrap();
         assert!((house.rung - 3.0 / 16.0).abs() < 1e-9);
         assert!(house.score > 0.8);
         // A fader that cannot reach the zone says so in the score.
-        let narrow = reach(108.0, 45.0, 40.0, 50.0);
-        assert!(narrow.iter().find(|r| r.genre == "dubstep").unwrap().score < 0.2);
+        let narrow = reach(108.0, 45.0, 44.0, 46.0, &[]);
+        assert!(narrow.iter().find(|r| r.genre == "jungle").unwrap().score < 0.4);
+    }
+
+    /// The fault this table was rewritten for: one felt number an octave
+    /// down put the test record's dubstep at 26.3 RPM, and the fader has no
+    /// business being pinned near its bottom stop to play a 119.8 record.
+    #[test]
+    fn no_genre_is_reached_by_falling_an_octave() {
+        for &(bpm, cut) in &[(119.8, 45.0), (108.0, 45.0), (128.0, 33.3333), (174.0, 45.0)] {
+            for entry in reach(bpm, cut, 16.0, 90.0, &[]) {
+                assert!(
+                    entry.sub_cents.abs() < 800.0,
+                    "{} on a {bpm} cut at {cut} costs {} cents at {} RPM",
+                    entry.genre,
+                    entry.sub_cents,
+                    entry.rpm
+                );
+                assert!(entry.felt_bpm > 0.0);
+            }
+        }
+        // The record the room was driven on: dubstep at a fader the hand
+        // can hold, not a tenth of the way up it.
+        let dubstep = reach(119.8, 45.0, 16.0, 90.0, &[]).into_iter().find(|r| r.genre == "dubstep").unwrap();
+        assert!(dubstep.rpm > 40.0, "dubstep at {} RPM", dubstep.rpm);
+        assert!((dubstep.lands_bpm * dubstep.octave - 140.0).abs() < 5.0);
+    }
+
+    /// The tune's own rungs decide between rungs the arithmetic likes
+    /// equally, which is what "score by the rung's fit" means.
+    #[test]
+    fn the_tunes_measured_rungs_move_the_chip() {
+        let plain = reach(108.0, 45.0, 16.0, 90.0, &[]);
+        let mut fits: Vec<RungFit> = RUNGS
+            .iter()
+            .map(|&rung| RungFit {
+                rung,
+                near_beats: rung * 2.4,
+                far_beats: 2.0 * rung * 2.4,
+                lock: 0.0,
+                flip: 0.0,
+                smear: 1.0,
+                emergent_bpm: None,
+                emergent_strength: 0.0,
+            })
+            .collect();
+        // A tune that does nothing anywhere scores every chip lower than
+        // the arithmetic alone would.
+        let dead = reach(108.0, 45.0, 16.0, 90.0, &fits);
+        for (before, after) in plain.iter().zip(dead.iter()) {
+            assert!(after.score <= before.score + 1e-9, "{} rose on a dead tune", after.genre);
+        }
+        // A tune that flips hard on the 3/8 rung and nowhere else pulls
+        // dubstep — a flip genre — off the rung the arithmetic prefers by a
+        // hair and onto the one the record actually plays.
+        fits[5].flip = 0.9;
+        let lively = reach(108.0, 45.0, 16.0, 90.0, &fits);
+        let dubstep = lively.iter().find(|r| r.genre == "dubstep").unwrap();
+        assert!((dubstep.rung - 3.0 / 8.0).abs() < 1e-9, "dubstep's rung {}", dubstep.rung);
+        // A lock genre is not moved by a flip.
+        let house = lively.iter().find(|r| r.genre == "house").unwrap();
+        assert!((house.rung - 3.0 / 16.0).abs() < 1e-9, "house's rung {}", house.rung);
+    }
+
+    /// The envelope is the reference's at any rate the deck runs: scaling
+    /// the window up to 48 kHz measured 85 ms where the reference measures
+    /// 46, and read a different fit for every ring.
+    #[test]
+    fn the_envelope_is_the_references_at_the_decks_rate() {
+        let reference = onset_envelope(&clicks(120.0, 12.0), REFERENCE_RATE);
+        let deck = onset_envelope(&clicks_at(120.0, 12.0, 48_000.0), 48_000.0);
+        assert!((reference.1 - ENVELOPE_FPS).abs() < 1e-9);
+        assert!((deck.1 - ENVELOPE_FPS).abs() < 1e-9, "48 kHz reads {} fps", deck.1);
+        let (left, right) = (&reference.0, &deck.0);
+        assert!(left.len().abs_diff(right.len()) <= 2, "{} frames against {}", left.len(), right.len());
+        // The same clicks in the same frames: the two envelopes correlate
+        // where a 4096-point window against a 1024 does not.
+        let count = left.len().min(right.len());
+        let (a, b) = (standardised(&left[..count]), standardised(&right[..count]));
+        let correlation = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum::<f64>() / count as f64;
+        assert!(correlation > 0.9, "the two rates correlate at {correlation}");
+        // And the scores they carry agree.
+        let at_reference = rung_fits(&reference.0, reference.1, 120.0, 45.0);
+        let at_deck = rung_fits(&deck.0, deck.1, 120.0, 45.0);
+        for (one, other) in at_reference.iter().zip(at_deck.iter()) {
+            assert!((one.lock - other.lock).abs() < 0.06, "rung {} locks {} against {}", one.rung, one.lock, other.lock);
+        }
+    }
+
+    #[test]
+    fn a_fit_never_reads_past_the_lamp() {
+        // A turn whose whole energy sits inside the teeth runs past one
+        // before it is bounded; the room draws a lamp that stops at one.
+        let fps = ENVELOPE_FPS;
+        let frames_per_turn = 44_100.0;
+        let length = (frames_per_turn * fps / 44_100.0).round() as usize;
+        let mut envelope = vec![0.0_f32; length * 3];
+        for tooth in 0..3 {
+            let centre = (tooth as f64 * length as f64 / 3.0).round() as usize;
+            envelope[centre] = 40.0;
+        }
+        let score = ring_score(&envelope, fps, 44_100.0, frames_per_turn, 1.0 / 3.0, 0);
+        assert!(score.three_step <= 1.0, "fit {}", score.three_step);
+        assert!(score.three_step >= -1.0);
+    }
+
+    #[test]
+    fn a_ring_is_the_same_ring_within_a_thirty_second_of_a_turn() {
+        let turn = 64_000.0;
+        assert!(same_ring(64_000, 64_000 + (turn / 32.0) as u64, turn));
+        assert!(!same_ring(64_000, 64_000 + (turn / 8.0) as u64, turn));
+        // The engine answering a lock a frame off is the same ring.
+        assert!(same_ring(64_000, 63_999, turn));
+    }
+
+    #[test]
+    fn the_seam_walk_names_its_turns() {
+        assert_eq!(seam(2.4, 16), Some((12, 5)));
+        assert_eq!(seam(4.0, 16), Some((4, 1)));
+        assert_eq!(seam(3.0 / 2.0, 16), Some((3, 2)));
+        // A tempo that closes on nothing inside the bar says so.
+        assert_eq!(seam(2.717, 16), None);
+    }
+
+    #[test]
+    fn a_glide_is_written_down_and_costs_the_step_its_time() {
+        // Two turns at 33 after a turn at 45, the second step gliding over
+        // one of its turns: the glide takes longer than the same turn at
+        // the new speed, and the seam moves with it.
+        let cut = vec![
+            Step { kind: StepKind::Platter, ring_start_frame: 0, rung: 1.0 / 3.0, rpm: 45.0, turns: 1, swing: 0.0, needles: true, glide: 0 },
+            Step { kind: StepKind::Platter, ring_start_frame: 64_000, rung: 1.0 / 3.0, rpm: 33.3333, turns: 2, swing: 0.0, needles: true, glide: 0 },
+        ];
+        let mut glided = cut.clone();
+        glided[1].glide = 1;
+        let straight = steps_to_performance(&cut, ScratchPerformanceWorld::default(), 48_000.0, 45.0, "a", "A");
+        let sliding = steps_to_performance(&glided, ScratchPerformanceWorld::default(), 48_000.0, 45.0, "b", "B");
+        assert!(
+            sliding.performance.duration_frames < straight.performance.duration_frames,
+            "a glide from 45 to 33 passes its turn faster than 33 does"
+        );
+        let cut_pitches = straight.performance.events.iter().filter(|e| e.event_type.name() == "pitch").count();
+        let glided_pitches = sliding.performance.events.iter().filter(|e| e.event_type.name() == "pitch").count();
+        assert_eq!(cut_pitches, 2, "a cut is one pitch a speed");
+        assert!(glided_pitches > cut_pitches, "a glide is written down, not hidden");
+        // The ramp ends on the step's own speed and the log stays in order.
+        let last = sliding.performance.events.iter().filter(|e| e.event_type.name() == "pitch").last().unwrap();
+        assert!((last.value.unwrap() - 33.3333).abs() < 1e-6);
+        assert!(sliding.performance.events.windows(2).all(|pair| pair[0].frame_offset <= pair[1].frame_offset));
+        // A step that never changes speed never glides, whatever it says.
+        let held = vec![Step { kind: StepKind::Platter, ring_start_frame: 0, rung: 1.0 / 3.0, rpm: 45.0, turns: 4, swing: 0.0, needles: true, glide: 4 }];
+        let out = steps_to_performance(&held, ScratchPerformanceWorld::default(), 48_000.0, 45.0, "c", "C");
+        assert_eq!(out.performance.duration_frames, (48_000.0_f64 * 60.0 / 45.0 * 4.0).round() as i64);
+    }
+
+    #[test]
+    fn a_bed_carries_where_it_starts_how_long_it_runs_and_its_level() {
+        let steps = vec![
+            Step { kind: StepKind::Platter, ring_start_frame: 0, rung: 1.0 / 3.0, rpm: 45.0, turns: 1, swing: 0.0, needles: true, glide: 0 },
+            Step { kind: StepKind::Bed, ring_start_frame: 128_000, rung: 1.0 / 3.0, rpm: 45.0, turns: 3, swing: 0.0, needles: true, glide: 0 },
+            Step { kind: StepKind::Bed, ring_start_frame: 192_000, rung: 1.0 / 4.0, rpm: 45.0, turns: 2, swing: 0.0, needles: true, glide: 0 },
+            Step { kind: StepKind::Platter, ring_start_frame: 64_000, rung: 1.0 / 3.0, rpm: 45.0, turns: 1, swing: 0.0, needles: true, glide: 0 },
+        ];
+        let out = steps_to_performance(&steps, ScratchPerformanceWorld::default(), 48_000.0, 45.0, "bar", "BAR");
+        let turn = (48_000.0_f64 * 60.0 / 45.0).round() as u64;
+        assert_eq!(out.beds.len(), 2);
+        // Both beds were laid after the first platter turn, and both run to
+        // the end of the bar.
+        for bed in &out.beds {
+            assert_eq!(bed.at_frame, turn);
+            assert_eq!(bed.frames, turn);
+        }
+        assert_eq!(out.beds[0].turns, 3, "a bed keeps its own loop length");
+        assert_eq!(out.beds[1].turns, 2);
+        // Two voices under the platter cannot sum past it.
+        assert!((out.beds[0].gain - (0.5_f64).sqrt()).abs() < 1e-6, "gain {}", out.beds[0].gain);
+    }
+
+    #[test]
+    fn swing_moves_the_music_and_not_the_seam() {
+        let straight = vec![Step { kind: StepKind::Platter, ring_start_frame: 96_000, rung: 1.0 / 3.0, rpm: 45.0, turns: 1, swing: 0.0, needles: true, glide: 0 }];
+        let mut swung = straight.clone();
+        swung[0].swing = 1.0 / 16.0;
+        let a = steps_to_performance(&straight, ScratchPerformanceWorld::default(), 48_000.0, 45.0, "a", "A");
+        let b = steps_to_performance(&swung, ScratchPerformanceWorld::default(), 48_000.0, 45.0, "b", "B");
+        assert_eq!(a.performance.duration_frames, b.performance.duration_frames, "the seam did not move");
+        let read = |out: &StepsPerformance| out.performance.events[0].position_frames.unwrap();
+        assert!((read(&b) - read(&a) - 48_000.0 * 60.0 / 45.0 / 16.0).abs() < 1.0, "the ring moved a sixteenth of a turn");
     }
 
     #[test]
@@ -1030,7 +1567,7 @@ mod tests {
                 onset_density: if index % 2 == 0 { 0.3 } else { 0.05 },
             })
             .collect();
-        let target = reach(108.0, 45.0, 16.0, 90.0).into_iter().find(|r| r.genre == "dubstep").unwrap();
+        let target = reach(108.0, 45.0, 16.0, 90.0, &[]).into_iter().find(|r| r.genre == "dubstep").unwrap();
         let context = ProposalContext { frames_per_turn, frames_per_beat: 26_666.0 };
         let first = propose_next_step(&side, &[], &target, 0, context).unwrap();
         assert!(first.reason.starts_with("drop"), "{}", first.reason);
@@ -1047,10 +1584,10 @@ mod tests {
     #[test]
     fn a_bar_of_steps_is_a_take_that_normalises() {
         let steps = vec![
-            Step { kind: StepKind::Platter, ring_start_frame: 64_000, rung: 1.0 / 3.0, rpm: 33.3333, turns: 1 },
-            Step { kind: StepKind::Bed, ring_start_frame: 128_000, rung: 1.0 / 3.0, rpm: 33.3333, turns: 4 },
-            Step { kind: StepKind::Platter, ring_start_frame: 192_000, rung: 1.0 / 3.0, rpm: 33.3333, turns: 1 },
-            Step { kind: StepKind::Platter, ring_start_frame: 64_000, rung: 3.0 / 16.0, rpm: 45.0, turns: 2 },
+            Step { kind: StepKind::Platter, ring_start_frame: 64_000, rung: 1.0 / 3.0, rpm: 33.3333, turns: 1, swing: 0.0, needles: true, glide: 0 },
+            Step { kind: StepKind::Bed, ring_start_frame: 128_000, rung: 1.0 / 3.0, rpm: 33.3333, turns: 4, swing: 0.0, needles: true, glide: 0 },
+            Step { kind: StepKind::Platter, ring_start_frame: 192_000, rung: 1.0 / 3.0, rpm: 33.3333, turns: 1, swing: 0.0, needles: true, glide: 0 },
+            Step { kind: StepKind::Platter, ring_start_frame: 64_000, rung: 3.0 / 16.0, rpm: 45.0, turns: 2, swing: 0.0, needles: true, glide: 0 },
         ];
         let out = steps_to_performance(&steps, ScratchPerformanceWorld::default(), 48_000.0, 45.0, "bar-1", "BAR 1");
         assert_eq!(out.beds.len(), 1);
