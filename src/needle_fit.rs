@@ -11,7 +11,7 @@
 //! of multiply-adds per lag.
 //!
 //! The definitions match `scripts/research/needle-fit-reference.py` in
-//! dubplate-web, whose measurements on AFTER DARK are the fixture in
+//! the web half, whose measurements on AFTER DARK are the fixture in
 //! `tests/fixtures/needle-fit/`. The onset envelope is the reference's —
 //! spectral flux on a 1024-point window at a 128 hop (22.05 kHz), the
 //! magnitude log-compressed as `ln(1 + 50·mag)`, positive differences
