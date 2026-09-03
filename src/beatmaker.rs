@@ -194,6 +194,20 @@ fn clamp_swing(swing: f64) -> f64 {
     if swing.is_finite() { swing.clamp(-needle_fit::SWING_TURNS, needle_fit::SWING_TURNS) } else { 0.0 }
 }
 
+/// WOBBLE's two, held to the ceilings the compile holds them to.
+///
+/// The same clamp `needle_fit::wobble_rpm` applies when it writes the ramp
+/// out, done here as well so the document says what will be played rather
+/// than what was asked for: a depth the compile is going to cut to 0.12 is
+/// not the step's depth, and a step that reads back differently from how it
+/// sounds is the bug this room is easiest to write.
+fn clamp_wobble(depth: f64, hz: f64) -> (f64, f64) {
+    (
+        if depth.is_finite() { depth.clamp(0.0, needle_fit::WOBBLE_DEPTH_MAXIMUM) } else { 0.0 },
+        if hz.is_finite() { hz.clamp(0.0, needle_fit::WOBBLE_HZ_MAXIMUM) } else { 0.0 },
+    )
+}
+
 /// A glide cannot outrun the step it belongs to: the motor has the step's
 /// turns to reach the speed and no more.
 fn clamp_glide(glide: u32, turns: u32) -> u32 {
@@ -226,6 +240,8 @@ pub fn transition_beatmaker(input: BeatmakerTransitionInput) -> BeatmakerTransit
                     swing: 0.0,
                     needles: needles.unwrap_or(true),
                     glide: 0,
+                    wobble_depth: 0.0,
+                    wobble_hz: 0.0,
                     score,
                 });
                 document.proposal = None;
@@ -256,6 +272,8 @@ pub fn transition_beatmaker(input: BeatmakerTransitionInput) -> BeatmakerTransit
                         swing: 0.0,
                         needles: needles.unwrap_or(true),
                         glide: 0,
+                        wobble_depth: 0.0,
+                        wobble_hz: 0.0,
                         score,
                     });
                 }
@@ -295,6 +313,13 @@ pub fn transition_beatmaker(input: BeatmakerTransitionInput) -> BeatmakerTransit
         BeatmakerAction::SetStepNeedles { id, needles } => {
             if let Some(step) = document.steps.iter_mut().find(|step| step.id == id) {
                 step.needles = needles;
+            }
+        }
+        BeatmakerAction::SetStepWobble { id, depth, hz } => {
+            if let Some(step) = document.steps.iter_mut().find(|step| step.id == id) {
+                let (depth, hz) = clamp_wobble(depth, hz);
+                step.wobble_depth = depth;
+                step.wobble_hz = hz;
             }
         }
         BeatmakerAction::RemoveStep { id } => {
@@ -387,6 +412,8 @@ pub fn document_to_performance(
             swing: step.swing,
             needles: step.needles,
             glide: step.glide,
+            wobble_depth: step.wobble_depth,
+            wobble_hz: step.wobble_hz,
         })
         .collect();
     needle_fit::steps_to_performance(&steps, world, sample_rate, native_rpm, id, name)
@@ -427,6 +454,12 @@ pub struct BeatmakerCopy {
     pub glide: &'static str,
     pub diff: &'static str,
     pub feel: &'static str,
+    pub wobble: &'static str,
+    /// The card's honesty: a grid the record's own beat already carries,
+    /// and one the heads cannot stand far enough back to make.
+    pub grid_in_record: &'static str,
+    pub grid_needs: &'static str,
+    pub off_ladder: &'static str,
 }
 
 /// The room's numbers, once, for both platforms: the ladder, the genres,
@@ -457,6 +490,12 @@ pub struct BeatmakerContract {
     pub ring_identity_turns: f64,
     /// How far a step may be swung off its seam, either way, in turns.
     pub swing_turns: f64,
+    /// WOBBLE: the depths and rates the editor cycles, and the ceilings the
+    /// compile holds a step's own to.
+    pub wobble_depths: [f64; 4],
+    pub wobble_rates: [f64; 4],
+    pub wobble_depth_maximum: f64,
+    pub wobble_hz_maximum: f64,
     /// The travel of the PHASE lane, in turns: the lane is the deck's own
     /// nudge over one revolution, not a scrubber of its own.
     pub phase_travel_turns: f64,
@@ -495,6 +534,10 @@ pub fn beatmaker_document() -> BeatmakerContract {
         phase_scan_step_turns: 1.0 / 32.0,
         ring_identity_turns: needle_fit::RING_IDENTITY_TURNS,
         swing_turns: needle_fit::SWING_TURNS,
+        wobble_depths: [0.0, 0.03, 0.06, 0.10],
+        wobble_rates: [0.5, 1.0, 2.0, 4.0],
+        wobble_depth_maximum: needle_fit::WOBBLE_DEPTH_MAXIMUM,
+        wobble_hz_maximum: needle_fit::WOBBLE_HZ_MAXIMUM,
         phase_travel_turns: 1.0,
         parity_decibels: -60.0,
         copy: BeatmakerCopy {
@@ -515,6 +558,10 @@ pub fn beatmaker_document() -> BeatmakerContract {
             glide: "GLIDE",
             diff: "DIFF",
             feel: "FEEL",
+            wobble: "WOBBLE",
+            grid_in_record: "IN THE RECORD",
+            grid_needs: "NEEDS",
+            off_ladder: "OFF THE LADDER",
         },
     }
 }
@@ -554,7 +601,19 @@ mod tests {
         );
         assert!(out.changed);
         let target = out.document.target.clone().expect("a target");
-        assert!((target.rung - 1.0 / 3.0).abs() < 1e-9);
+        // Dubstep on a 108 is landed at 140 counted, felt 70: the grid is the
+        // record's own beat and the rung is the feel's fixed one.
+        assert!(target.grid_reachable && !target.grid_from_heads);
+        assert!((target.rung - 1.0 / 3.0).abs() < 1e-9, "the target's rung {}", target.rung);
+        // House on the same record needs the heads for its eighths, at the
+        // record's own rung 45/(2 × 108), on no fixed rung — and a step laid
+        // under that aim carries it exactly.
+        let house = run(out.document.clone(), BeatmakerAction::SetTarget { genre: "house".into(), fader_min_rpm: 16.0, fader_max_rpm: 90.0, rung_fits: Vec::new() });
+        let aim = house.document.target.clone().expect("a target");
+        assert!(aim.grid_from_heads && aim.grid_reachable);
+        assert!((aim.rung - 45.0 / 216.0).abs() < 1e-6, "house's rung {}", aim.rung);
+        let laid = run(house.document, BeatmakerAction::LockRing { id: "h".into(), score: ring(64_000, 0.9, 0.4), rung: None, rpm: None, step_kind: None, turns: None, needles: None });
+        assert!((laid.document.steps[0].rung - aim.rung).abs() < 1e-9, "the step's rung {} is not the aim's", laid.document.steps[0].rung);
 
         let out = run(out.document, BeatmakerAction::LockRing { id: "s1".into(), score: ring(64_000, 0.9, 0.4), rung: None, rpm: None, step_kind: None, turns: None, needles: None });
         assert!(out.changed);
@@ -581,7 +640,9 @@ mod tests {
         let out = run(out.document, BeatmakerAction::SetStepTurns { id: "s2".into(), turns: 99 });
         assert_eq!(out.document.steps[1].turns, MAXIMUM_TURNS);
         let out = run(out.document, BeatmakerAction::SetStepRung { id: "s1".into(), rung: 0.19 });
-        assert!((out.document.steps[0].rung - 3.0 / 16.0).abs() < 1e-9, "a rung snaps to the ladder");
+        assert!((out.document.steps[0].rung - 0.19).abs() < 1e-9, "a rung is any spacing the heads can stand at");
+        let out = run(out.document, BeatmakerAction::SetStepRung { id: "s1".into(), rung: 0.9 });
+        assert!((out.document.steps[0].rung - 3.0 / 8.0).abs() < 1e-9, "and no further than the last rung");
         let out = run(out.document, BeatmakerAction::SetStepRpm { id: "s1".into(), rpm: 200.0 });
         assert_eq!(out.document.steps[0].rpm, 90.0);
         let unchanged = run(out.document.clone(), BeatmakerAction::SetStepRpm { id: "nope".into(), rpm: 40.0 });
@@ -604,6 +665,17 @@ mod tests {
         assert!(out.document.steps[0].needles, "a step is laid with the heads out");
         let out = run(out.document, BeatmakerAction::SetStepNeedles { id: "s1".into(), needles: false });
         assert!(!out.document.steps[0].needles);
+        // WOBBLE is the step's own too, held to the compile's ceilings, and
+        // the document says what will be played.
+        let out = run(out.document, BeatmakerAction::SetStepWobble { id: "s1".into(), depth: 0.5, hz: 20.0 });
+        assert!(out.changed);
+        assert!((out.document.steps[0].wobble_depth - needle_fit::WOBBLE_DEPTH_MAXIMUM).abs() < 1e-9);
+        assert!((out.document.steps[0].wobble_hz - needle_fit::WOBBLE_HZ_MAXIMUM).abs() < 1e-9);
+        let out = run(out.document, BeatmakerAction::SetStepWobble { id: "s1".into(), depth: 0.06, hz: 1.0 });
+        assert!((out.document.steps[0].wobble_depth - 0.06).abs() < 1e-9);
+        let out = run(out.document, BeatmakerAction::SetStepGlide { id: "s1".into(), glide: 0 });
+        let wobbling = document_to_performance(&out.document, ScratchPerformanceWorld::default(), 48_000.0, 45.0, "wob", "WOB");
+        assert!(wobbling.performance.events.iter().filter(|e| e.event_type.name() == "pitch").count() >= 48, "the wobble reached the take");
         let bare = document_to_performance(&out.document, ScratchPerformanceWorld::default(), 48_000.0, 45.0, "bare", "BARE");
         let vfx = bare.performance.events.iter().find(|e| e.event_type.name() == "vinyl-vfx").unwrap();
         assert_eq!(vfx.scene, Some(0), "the heads stay in when the room had them in");
@@ -626,6 +698,8 @@ mod tests {
         let contract = beatmaker_document();
         assert_eq!(contract.rungs, RUNGS);
         assert!((contract.rung_amounts[4] - 0.75).abs() < 1e-9);
+        assert_eq!(contract.wobble_depths[0], 0.0);
+        assert!(contract.wobble_rates.iter().all(|hz| *hz <= contract.wobble_hz_maximum));
         assert_eq!(contract.genres.len(), 5);
         let json = serde_json::to_string(&contract).unwrap();
         assert!(json.contains("\"rungTitles\""));
