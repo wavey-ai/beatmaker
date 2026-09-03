@@ -43,6 +43,12 @@ pub struct BeatmakerStep {
     /// out as a ramp of `pitch` events and the tear is in the log.
     #[serde(default)]
     pub glide: u32,
+    /// WOBBLE: an LFO on the step's RPM — depth as a fraction, rate in
+    /// hertz. Zero either way is no wobble.
+    #[serde(default)]
+    pub wobble_depth: f64,
+    #[serde(default)]
+    pub wobble_hz: f64,
     pub score: RingScore,
 }
 
@@ -143,6 +149,7 @@ pub enum BeatmakerAction {
     SetStepGlide { id: String, glide: u32 },
     SetStepSwing { id: String, swing: f64 },
     SetStepNeedles { id: String, needles: bool },
+    SetStepWobble { id: String, depth: f64, hz: f64 },
     RemoveStep { id: String },
     Clear,
     /// The side's rings, scored, and where the needle is: the autopilot
@@ -164,8 +171,11 @@ pub struct BeatmakerTransition {
     pub changed: bool,
 }
 
+/// A step's rung is any spacing the heads can stand at, between the first
+/// rung and the last: a record's own division of a turn is on no fixed
+/// rung, and snapping it to one put the heads back off the beat.
 fn clamp_rung(rung: f64) -> f64 {
-    RUNGS[needle_fit::rung_index(rung)]
+    if rung.is_finite() { rung.clamp(needle_fit::RUNG_MINIMUM, needle_fit::RUNG_MAXIMUM) } else { RUNGS[4] }
 }
 
 fn clamp_rpm(rpm: f64) -> f64 {

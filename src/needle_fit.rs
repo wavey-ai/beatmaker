@@ -559,6 +559,19 @@ pub struct Reach {
     pub sub_cents: f64,
     pub score: f64,
     pub feel: String,
+    /// The grid the genre wants on top of its felt beat: the heads' pulse
+    /// as a multiple of the felt tempo (dubstep's 140 over 70 is 2).
+    #[serde(default)]
+    pub grid_multiple: f64,
+    /// The rung that lands that grid on *this* record, `cut_rpm ÷ (k × BPM₀)`.
+    #[serde(default)]
+    pub grid_rung: f64,
+    /// The pulse it adds — `k × felt` exactly, by construction.
+    #[serde(default)]
+    pub grid_pulse_bpm: f64,
+    /// Whether the heads can stand there.
+    #[serde(default)]
+    pub grid_reachable: bool,
 }
 
 /// A genre is two tempo zones, not one number. A tune can be *counted* in
@@ -578,14 +591,18 @@ struct Genre {
     /// on the grid (lock) or off it (flip).
     wants: &'static [f64],
     feel: &'static str,
+    /// The grid on top: the heads' pulse as a multiple of the felt beat.
+    /// Dubstep's 140 over its 70, house's straight eighths, footwork's
+    /// triplets under the kick, jungle's sixteenths.
+    grid: f64,
 }
 
 const GENRES: [Genre; 5] = [
-    Genre { name: "dubstep", counted: (138.0, 142.0), felt: (69.0, 71.0), wants: &[2.0 / 3.0, 4.0 / 5.0], feel: "flip" },
-    Genre { name: "dub", counted: (70.0, 80.0), felt: (70.0, 80.0), wants: &[0.5], feel: "lock" },
-    Genre { name: "house", counted: (120.0, 128.0), felt: (120.0, 128.0), wants: &[0.5], feel: "lock" },
-    Genre { name: "footwork", counted: (158.0, 162.0), felt: (79.0, 81.0), wants: &[2.0 / 3.0], feel: "flip" },
-    Genre { name: "jungle", counted: (165.0, 175.0), felt: (82.5, 87.5), wants: &[0.25], feel: "lock" },
+    Genre { name: "dubstep", counted: (138.0, 142.0), felt: (69.0, 71.0), wants: &[2.0 / 3.0, 4.0 / 5.0], feel: "flip", grid: 2.0 },
+    Genre { name: "dub", counted: (70.0, 80.0), felt: (70.0, 80.0), wants: &[0.5], feel: "lock", grid: 2.0 },
+    Genre { name: "house", counted: (120.0, 128.0), felt: (120.0, 128.0), wants: &[0.5], feel: "lock", grid: 2.0 },
+    Genre { name: "footwork", counted: (158.0, 162.0), felt: (79.0, 81.0), wants: &[2.0 / 3.0], feel: "flip", grid: 3.0 },
+    Genre { name: "jungle", counted: (165.0, 175.0), felt: (82.5, 87.5), wants: &[0.25], feel: "lock", grid: 4.0 },
 ];
 
 /// The tempo octaves a landing may be read in: half-time, straight, and
@@ -688,18 +705,31 @@ pub fn reach(
             }
             let (rpm, octave, closeness, zone, _) = best.unwrap_or((cut_rpm, 1.0, 0.0, "counted", 0.0));
             let lands = bpm * rpm / cut_rpm;
+            let felt = lands * octave;
+            // The grid on top. The rung that lands it is the record's own,
+            // independent of the RPM; where the heads can stand there it is
+            // the reach's rung, and the pulse it adds is the grid exactly.
+            // Where they cannot, the nearest fixed rung stands in and the
+            // chip says so with half its score.
+            let grid_rung = cut_rpm / (genre.grid * bpm * octave);
+            let grid_reachable = (RUNG_MINIMUM - 1e-9..=RUNG_MAXIMUM + 1e-9).contains(&grid_rung);
+            let rung = if grid_reachable { grid_rung } else { rung };
             Reach {
                 genre: genre.name.to_owned(),
                 rpm: tidy(rpm),
-                rung,
+                rung: tidy(rung),
                 lands_bpm: tidy(lands),
-                felt_bpm: tidy(lands * octave),
+                felt_bpm: tidy(felt),
                 octave,
                 zone: zone.to_owned(),
                 adds_bpm: tidy(rpm / rung),
                 sub_cents: tidy(1200.0 * (rpm / cut_rpm).log2()),
-                score: tidy(closeness * fit),
+                score: tidy(closeness * fit * if grid_reachable { 1.0 } else { 0.5 }),
                 feel: genre.feel.to_owned(),
+                grid_multiple: genre.grid,
+                grid_rung: tidy(grid_rung),
+                grid_pulse_bpm: tidy(genre.grid * felt),
+                grid_reachable,
             }
         })
         .collect()
@@ -862,6 +892,14 @@ pub struct Step {
     pub rung: f64,
     pub rpm: f64,
     pub turns: u32,
+    /// WOBBLE: an LFO on the step's RPM, as a fraction of it and a rate in
+    /// hertz. A moving RPM Dopplers the heads against the dry read — the
+    /// wobble a vinyl sub gets — and the compile writes it out as `pitch`
+    /// events, so the live bar and the render hear the same one.
+    #[serde(default)]
+    pub wobble_depth: f64,
+    #[serde(default)]
+    pub wobble_hz: f64,
     /// The ring shifted off the seam, in turns, within `SWING_TURNS`: the
     /// late snare a straight grid cannot play.
     #[serde(default)]
@@ -928,7 +966,45 @@ pub fn rung_index(rung: f64) -> usize {
 /// The SPREAD amount that lands exactly on a rung: the engine steps the
 /// ladder as `ceil(amount × 6)`, so each rung's centre is `(i + ½) / 6`.
 pub fn rung_amount(rung: f64) -> f64 {
-    (rung_index(rung) as f64 + 0.5) / RUNGS.len() as f64
+    crate::vinyl_vfx::three_needle_amount(rung)
+}
+
+/// The spread's reach: the heads can stand anywhere between the first rung
+/// and the last, and the far head at twice the near one never lands a
+/// whole revolution back.
+pub const RUNG_MINIMUM: f64 = 1.0 / 16.0;
+pub const RUNG_MAXIMUM: f64 = 3.0 / 8.0;
+
+/// A rung that is this record's own: the near head a whole number of beats
+/// back, so the pulse the heads add is exactly `k` times the beat at any
+/// RPM. `cut_rpm ÷ (k × BPM₀)` — 0.267 for the double on an 84 BPM
+/// pressing, on no fixed rung, which is why the ladder is continuous.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatchRung {
+    pub multiple: f64,
+    pub rung: f64,
+    /// The pulse the heads add at the cut speed: `k × BPM₀`.
+    pub adds_bpm: f64,
+    pub reachable: bool,
+}
+
+pub fn match_rungs(bpm: f64, cut_rpm: f64) -> Vec<MatchRung> {
+    if !(bpm > 0.0) || !(cut_rpm > 0.0) {
+        return Vec::new();
+    }
+    [2.0, 3.0, 4.0]
+        .iter()
+        .map(|&multiple| {
+            let rung = cut_rpm / (multiple * bpm);
+            MatchRung {
+                multiple,
+                rung: tidy(rung),
+                adds_bpm: tidy(multiple * bpm),
+                reachable: (RUNG_MINIMUM - 1e-9..=RUNG_MAXIMUM + 1e-9).contains(&rung),
+            }
+        })
+        .collect()
 }
 
 fn yes() -> bool {
@@ -992,6 +1068,20 @@ pub fn step_seconds(from_rpm: f64, to_rpm: f64, glide_turns: f64, turns: f64) ->
 /// still a short log.
 const GLIDE_EVENTS_PER_TURN: f64 = 8.0;
 const GLIDE_EVENTS_MAXIMUM: usize = 128;
+/// A wobble is written at this many `pitch` events a second, and no more
+/// than this many per step.
+pub const WOBBLE_EVENTS_PER_SECOND: f64 = 48.0;
+const WOBBLE_EVENTS_MAXIMUM: usize = 512;
+pub const WOBBLE_DEPTH_MAXIMUM: f64 = 0.12;
+pub const WOBBLE_HZ_MAXIMUM: f64 = 8.0;
+
+/// The RPM a wobbling step is at `seconds` into itself: its own RPM, plus
+/// the sine. The same line the live bar drives the platter along.
+pub fn wobble_rpm(rpm: f64, depth: f64, hz: f64, seconds: f64) -> f64 {
+    let depth = if depth.is_finite() { depth.clamp(0.0, WOBBLE_DEPTH_MAXIMUM) } else { 0.0 };
+    let hz = if hz.is_finite() { hz.clamp(0.0, WOBBLE_HZ_MAXIMUM) } else { 0.0 };
+    rpm * (1.0 + depth * (2.0 * std::f64::consts::PI * hz * seconds).sin())
+}
 
 /// The bar as a take: the platter steps become a schema-5 performance
 /// with no gestures — a `locked-groove` at each turn boundary, a `pitch`
@@ -1085,7 +1175,20 @@ pub fn steps_to_performance(
             events.push(vfx);
             last_scene = Some(scene);
         }
-        offset += step_seconds(from_rpm, rpm, glide, turns) * sample_rate;
+        let step_length = step_seconds(from_rpm, rpm, glide, turns);
+        // WOBBLE, written down: the sine sampled along the step and the
+        // last waypoint back on the step's own RPM so the next seam is
+        // clean. A step that also glides keeps its glide; the wobble waits.
+        if step.wobble_depth > 0.0 && step.wobble_hz > 0.0 && glide <= 0.0 {
+            let count = ((step_length * WOBBLE_EVENTS_PER_SECOND).ceil() as usize).clamp(2, WOBBLE_EVENTS_MAXIMUM);
+            for waypoint in 1..=count {
+                let seconds = step_length * waypoint as f64 / count as f64;
+                let mut pitch = event(ScratchPerformanceEventType::Pitch, (offset + seconds * sample_rate).round() as i64);
+                pitch.value = Some(if waypoint == count { rpm } else { wobble_rpm(rpm, step.wobble_depth, step.wobble_hz, seconds) });
+                events.push(pitch);
+            }
+        }
+        offset += step_length * sample_rate;
         bed_cursor = offset;
     }
     // A glide's waypoints are written inside their step, so the vector is
