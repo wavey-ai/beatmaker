@@ -378,6 +378,10 @@ pub struct BeatmakerPerformanceInput {
     #[serde(default)]
     pub world: ScratchPerformanceWorld,
     pub sample_rate: f64,
+    /// The record's own rate, when it is not the output's (a 44.1 kHz
+    /// pressing on a 48 kHz deck). Ring starts and the swing are in it.
+    #[serde(default)]
+    pub source_sample_rate: Option<f64>,
     pub native_rpm: f64,
     #[serde(default)]
     pub id: Option<String>,
@@ -388,7 +392,7 @@ pub struct BeatmakerPerformanceInput {
 pub fn beatmaker_performance(input: BeatmakerPerformanceInput) -> StepsPerformance {
     let id = input.id.filter(|id| !id.is_empty()).unwrap_or_else(|| "beatmaker".to_owned());
     let name = input.name.filter(|name| !name.is_empty()).unwrap_or_else(|| "BEATMAKER".to_owned());
-    document_to_performance(&input.document, input.world, input.sample_rate, input.native_rpm, &id, &name)
+    document_to_performance_rated(&input.document, input.world, input.sample_rate, input.source_sample_rate.unwrap_or(input.sample_rate), input.native_rpm, &id, &name)
 }
 
 /// The bar as a log: the document's steps through `steps_to_performance`.
@@ -396,6 +400,18 @@ pub fn document_to_performance(
     document: &BeatmakerDocument,
     world: ScratchPerformanceWorld,
     sample_rate: f64,
+    native_rpm: f64,
+    id: &str,
+    name: &str,
+) -> StepsPerformance {
+    document_to_performance_rated(document, world, sample_rate, sample_rate, native_rpm, id, name)
+}
+
+pub fn document_to_performance_rated(
+    document: &BeatmakerDocument,
+    world: ScratchPerformanceWorld,
+    sample_rate: f64,
+    source_sample_rate: f64,
     native_rpm: f64,
     id: &str,
     name: &str,
@@ -416,7 +432,7 @@ pub fn document_to_performance(
             wobble_hz: step.wobble_hz,
         })
         .collect();
-    needle_fit::steps_to_performance(&steps, world, sample_rate, native_rpm, id, name)
+    needle_fit::steps_to_performance_rated(&steps, world, sample_rate, source_sample_rate, native_rpm, id, name)
 }
 
 // MARK: The contract document

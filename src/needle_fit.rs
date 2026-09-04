@@ -1191,8 +1191,27 @@ pub fn steps_to_performance(
     id: &str,
     name: &str,
 ) -> StepsPerformance {
+    steps_to_performance_rated(steps, world, sample_rate, sample_rate, native_rpm, id, name)
+}
+
+/// The same, with the two rates apart: `sample_rate` is the output's — the
+/// clock the log's frames and the bar's seams are counted in, the deck's
+/// context — and `source_sample_rate` the record's, which ring starts and
+/// the swing are measured in. A 44.1 kHz pressing on a 48 kHz deck has
+/// both, and a log that counted its seams in the record's rate replayed
+/// eight per cent out against its own render.
+pub fn steps_to_performance_rated(
+    steps: &[Step],
+    world: ScratchPerformanceWorld,
+    sample_rate: f64,
+    source_sample_rate: f64,
+    native_rpm: f64,
+    id: &str,
+    name: &str,
+) -> StepsPerformance {
     let native_rpm = if native_rpm.is_finite() && native_rpm > 0.0 { native_rpm } else { 45.0 };
     let sample_rate = if sample_rate.is_finite() && sample_rate > 0.0 { sample_rate } else { 48_000.0 };
+    let source_sample_rate = if source_sample_rate.is_finite() && source_sample_rate > 0.0 { source_sample_rate } else { sample_rate };
     let platter: Vec<&Step> = steps.iter().filter(|step| step.kind == StepKind::Platter).collect();
     let first = platter.first().copied();
     let mut events = Vec::new();
@@ -1232,7 +1251,7 @@ pub fn steps_to_performance(
         // Swing moves where the ring is *read from*, not when the step
         // starts: the seam stays on the grid and the music inside it
         // arrives late.
-        let source_turn = sample_rate * 60.0 / native_rpm;
+        let source_turn = source_sample_rate * 60.0 / native_rpm;
         let swung = step.swing.clamp(-SWING_TURNS, SWING_TURNS) * source_turn;
         lock.position_frames = Some((step.ring_start_frame as f64 + swung).max(0.0));
         events.push(lock);
@@ -1329,7 +1348,7 @@ pub fn steps_to_performance(
         release_id: String::new(),
         created_at: String::new(),
         replay_seed: schema::replay_seed(id),
-        source_sample_rate: sample_rate,
+        source_sample_rate,
         output_sample_rate: sample_rate,
         duration_frames,
         duration_ms: duration_frames as f64 / sample_rate * 1_000.0,
