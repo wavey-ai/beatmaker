@@ -842,13 +842,23 @@ pub fn same_ring(left: u64, right: u64, frames_per_turn: f64) -> bool {
     (left as f64 - right as f64).abs() <= tolerance
 }
 
+/// A ring within this much of a turn of another is the same turn of the
+/// record at another phase — the same music — and a bar does not want it
+/// twice. `same_ring` (a thirty-second) is identity; this is sameness for
+/// a proposal, which is a wider question.
+pub const SAME_TURN_TURNS: f64 = 0.5;
+
+fn same_turn(left: u64, right: u64, frames_per_turn: f64) -> bool {
+    (left as f64 - right as f64).abs() <= frames_per_turn * SAME_TURN_TURNS
+}
+
 /// The next platter step, from the side's ring scores: within sixteen
 /// turns of the needle, a drop (dense) on odd steps and a skank (sparse)
-/// on even ones where one is found, else the best fit of any kind. A ring
-/// already in the bar is passed over while anything unused clears
-/// `FOUND_THRESHOLD`, and the ring just taken is never offered back unless
-/// nothing else clears it at all. Sameness is `same_ring`, not an exact
-/// frame.
+/// on even ones where one is found, else the best fit of any kind. A turn
+/// already in the bar — any ring within half a turn of a laid one — is
+/// passed over while anything unused clears `FOUND_THRESHOLD`, and the
+/// turn just taken is never offered back unless nothing else clears it at
+/// all.
 pub fn propose_next_step(
     side: &[RingScore],
     steps_so_far: &[StepProposal],
@@ -875,10 +885,10 @@ pub fn propose_next_step(
         left.three_step.partial_cmp(&right.three_step).unwrap_or(std::cmp::Ordering::Equal)
     };
     let unused = |ring: &&RingScore| {
-        !steps_so_far.iter().any(|step| same_ring(ring.start_frame, step.start_frame, turn))
+        !steps_so_far.iter().any(|step| same_turn(ring.start_frame, step.start_frame, turn))
     };
     let not_last = |ring: &&RingScore| {
-        steps_so_far.last().is_none_or(|step| !same_ring(ring.start_frame, step.start_frame, turn))
+        steps_so_far.last().is_none_or(|step| !same_turn(ring.start_frame, step.start_frame, turn))
     };
     // The wanted kind among rings the bar has not used, where one clears
     // the found threshold; then the best unused fit; then the best fit that
@@ -1249,14 +1259,20 @@ pub fn steps_to_performance(
         let step_length = step_seconds(from_rpm, rpm, glide, turns);
         // WOBBLE, written down: the sine sampled along the step and the
         // last waypoint back on the step's own RPM so the next seam is
-        // clean. A step that also glides keeps its glide; the wobble waits.
-        if step.wobble_depth > 0.0 && step.wobble_hz > 0.0 && glide <= 0.0 {
-            let count = ((step_length * WOBBLE_EVENTS_PER_SECOND).round() as usize).clamp(2, WOBBLE_EVENTS_MAXIMUM);
-            for waypoint in 1..=count {
-                let seconds = step_length * waypoint as f64 / count as f64;
-                let mut pitch = event(ScratchPerformanceEventType::Pitch, (offset + seconds * sample_rate).round() as i64);
-                pitch.value = Some(if waypoint == count { rpm } else { wobble_rpm(rpm, step.wobble_depth, step.wobble_hz, seconds) });
-                events.push(pitch);
+        // clean. A step that also glides keeps its glide and the wobble
+        // rides after it, from the moment the ramp lands on the step's
+        // speed, starting at phase zero so the join is seamless.
+        if step.wobble_depth > 0.0 && step.wobble_hz > 0.0 {
+            let ramp = if glide > 0.0 { step_seconds(from_rpm, rpm, glide, glide) } else { 0.0 };
+            let span = step_length - ramp;
+            if span > 1.0 / WOBBLE_EVENTS_PER_SECOND {
+                let count = ((span * WOBBLE_EVENTS_PER_SECOND).round() as usize).clamp(2, WOBBLE_EVENTS_MAXIMUM);
+                for waypoint in 1..=count {
+                    let along = span * waypoint as f64 / count as f64;
+                    let mut pitch = event(ScratchPerformanceEventType::Pitch, (offset + (ramp + along) * sample_rate).round() as i64);
+                    pitch.value = Some(if waypoint == count { rpm } else { wobble_rpm(rpm, step.wobble_depth, step.wobble_hz, along) });
+                    events.push(pitch);
+                }
             }
         }
         offset += step_length * sample_rate;
@@ -1702,14 +1718,23 @@ mod tests {
         let names: Vec<&str> = out.performance.events.iter().map(|event| event.event_type.name()).collect();
         assert!(names.iter().all(|name| schema::EVENT_TYPES.contains(name)));
         schema::normalize_scratch_performance(out.performance, 48_000.0, 48_000.0).expect("a wobbling bar normalises");
-        // A glide and a wobble on one step: the glide is kept, the wobble waits.
+        // A glide and a wobble on one step: the glide is kept, and the
+        // wobble rides after it — no wobble event lands inside the ramp,
+        // the first is at the step's speed, the last too.
         let mut gliding = vec![steps[0].clone(), steps[0].clone()];
         gliding[0].wobble_depth = 0.0;
         gliding[1].rpm = 33.3333;
         gliding[1].glide = 1;
+        gliding[1].turns = 3;
         let out = steps_to_performance(&gliding, ScratchPerformanceWorld::default(), 48_000.0, 45.0, "g", "G");
-        let count = out.performance.events.iter().filter(|event| event.event_type == ScratchPerformanceEventType::Pitch).count();
-        assert!(count < 20, "{} pitch events: the wobble was written over the glide", count);
+        let seam = 64_000_i64;
+        let ramp_frames = (step_seconds(45.0, 33.3333, 1.0, 1.0) * 48_000.0).round() as i64;
+        let after: Vec<&ScratchPerformanceEvent> = out.performance.events.iter().filter(|event| event.event_type == ScratchPerformanceEventType::Pitch && event.frame_offset > seam + ramp_frames).collect();
+        assert!(after.len() > 48, "{} pitch events after the glide: the wobble did not ride", after.len());
+        assert!(after.iter().all(|event| (30.0..=36.7).contains(&event.value.unwrap())), "a wobble pitch left the band around 33.3");
+        assert!((after.last().unwrap().value.unwrap() - 33.3333).abs() < 1e-9);
+        let inside: Vec<f64> = out.performance.events.iter().filter(|event| event.event_type == ScratchPerformanceEventType::Pitch && event.frame_offset > seam && event.frame_offset <= seam + ramp_frames).map(|event| event.value.unwrap()).collect();
+        assert!(inside.windows(2).all(|pair| pair[1] <= pair[0] + 1e-9), "the ramp is not monotonic: a wobble event landed inside the glide");
         // Off is off.
         let mut still = steps.clone();
         still[0].wobble_depth = 0.0;
@@ -1865,6 +1890,15 @@ mod tests {
         assert!(second.reason.starts_with("skank"), "{}", second.reason);
         assert_eq!(second.rung, target.rung);
         assert_eq!(second.rpm, target.rpm);
+        // The same turn a quarter later is the same music, however well it
+        // fits: a bar does not want it twice.
+        let mut crowded = side.clone();
+        let mut twin = side[0].clone();
+        twin.start_frame = first.start_frame + (context.frames_per_turn / 4.0) as u64;
+        twin.three_step = 0.99;
+        crowded.push(twin);
+        let third = propose_next_step(&crowded, &[first.clone()], &target, first.start_frame, context).unwrap();
+        assert!(!same_turn(third.start_frame, first.start_frame, context.frames_per_turn), "the same turn a quarter later was offered back");
         let json = serde_json::to_string(&second).unwrap();
         let back: StepProposal = serde_json::from_str(&json).unwrap();
         assert_eq!(back, second);
