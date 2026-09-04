@@ -479,6 +479,10 @@ pub struct BeatmakerContract {
     pub maximum_turns: u32,
     pub fader_min_rpm: f64,
     pub fader_max_rpm: f64,
+    /// How far above its cut speed the reach may take a record, as a
+    /// fraction; never below. The genre's feel comes from the heads, not
+    /// from slowing the record.
+    pub reach_up_limit: f64,
     /// A ring reads as found at and above this three-step fit.
     pub found_threshold: f64,
     /// A rung's flip reads as a pulse at and above this.
@@ -528,6 +532,7 @@ pub fn beatmaker_document() -> BeatmakerContract {
         maximum_turns: MAXIMUM_TURNS,
         fader_min_rpm: 16.0,
         fader_max_rpm: 90.0,
+        reach_up_limit: needle_fit::REACH_UP_LIMIT,
         found_threshold: needle_fit::FOUND_THRESHOLD,
         flip_threshold: needle_fit::FLIP_THRESHOLD,
         lamp_gamma: 0.6,
@@ -601,9 +606,10 @@ mod tests {
         );
         assert!(out.changed);
         let target = out.document.target.clone().expect("a target");
-        // Dubstep on a 108 is landed at 140 counted, felt 70: the grid is the
-        // record's own beat and the rung is the feel's fixed one.
+        // Dubstep on a 108 is counted at 116.6, up 8 % and no more: the grid
+        // is the record's own beat and the rung is the feel's fixed one.
         assert!(target.grid_reachable && !target.grid_from_heads);
+        assert!(target.rpm >= 45.0 && target.rpm <= 45.0 * 1.08 + 1e-9, "the target's speed {}", target.rpm);
         assert!((target.rung - 1.0 / 3.0).abs() < 1e-9, "the target's rung {}", target.rung);
         // House on the same record needs the heads for its eighths, at the
         // record's own rung 45/(2 × 108), on no fixed rung — and a step laid

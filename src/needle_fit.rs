@@ -616,6 +616,15 @@ const GENRES: [Genre; 5] = [
     Genre { name: "jungle", counted: (165.0, 175.0), felt: (82.5, 87.5), wants: &[0.25], feel: "lock", grid: 4.0 },
 ];
 
+/// The record never goes below its cut speed — slowed, a record sounds
+/// like a slowed record, and no genre is worth that — and it goes up only
+/// a little: this much above the cut, at most. The genre's feel is not
+/// reached by dragging the tempo into a zone; it is made by the geometry,
+/// the heads a rung back adding the grid over the beat the record has,
+/// which holds its shape at any speed. The tempo zones are a preference
+/// the speed leans toward inside this window, no more.
+pub const REACH_UP_LIMIT: f64 = 0.08;
+
 /// The tempo octaves a landing may be read in: half-time, straight, and
 /// double-time. A tune at 80 is a 160 and a 40 at once, and which of them
 /// the room names is the difference between a sensible move and a fader
@@ -630,23 +639,27 @@ fn tidy(value: f64) -> f64 {
 }
 
 /// How near a landing sits to a zone: one inside it, falling away outside
-/// on a log scale so a quarter above and a quarter below cost the same.
+/// on a log scale, to nothing an octave away. The zone is a preference:
+/// a record that cannot be brought into it without slowing down is still
+/// given the genre's grid by the heads, and the chip says how far off the
+/// zone it stands.
 fn zone_closeness(value: f64, (low, high): (f64, f64)) -> f64 {
     if !value.is_finite() || value <= 0.0 {
         return 0.0;
     }
     let outside = if value < low { (low / value).ln() } else if value > high { (value / high).ln() } else { 0.0 };
-    (1.0 - outside / (1.25_f64).ln()).clamp(0.0, 1.0)
+    (1.0 - outside / (2.0_f64).ln()).clamp(0.0, 1.0)
 }
 
 /// Where each genre is from here.
 ///
 /// Every way of landing it is tried — the tune's beat into the counted
 /// zone and into the felt zone, each read half-time, straight and
-/// double-time — the RPM each would need is clamped to the fader, and the
-/// one that actually lands in a zone for the least pitch is taken. Ties
-/// inside a zone go to the smallest move, because a record that can reach
-/// a tempo two ways should reach it the way that costs its bass least.
+/// double-time — the RPM each would need is held to the window the record
+/// may move in (the cut speed up to `REACH_UP_LIMIT` above it, never
+/// below, inside the fader), and the one that lands in a zone for the
+/// least pitch is taken; failing a zone, the nearest. The heads then make
+/// the genre's grid over the beat the record has at that speed.
 ///
 /// The rung is the one whose near head stands nearest the feel's fraction
 /// of a beat *and* fits this tune: `rung_fits` measured off the record's
@@ -665,6 +678,9 @@ pub fn reach(
         return Vec::new();
     }
     let (fader_min, fader_max) = (fader_min_rpm.min(fader_max_rpm), fader_max_rpm.max(fader_min_rpm));
+    // Never below the cut; a little above it; inside the fader.
+    let floor = cut_rpm.clamp(fader_min, fader_max);
+    let ceiling = (cut_rpm * (1.0 + REACH_UP_LIMIT)).clamp(floor, fader_max);
     GENRES
         .iter()
         .map(|genre| {
@@ -691,7 +707,7 @@ pub fn reach(
             for (name, zone) in [("counted", genre.counted), ("felt", genre.felt)] {
                 let centre = (zone.0 * zone.1).sqrt();
                 for octave in OCTAVES {
-                    let rpm = (cut_rpm * centre / (octave * bpm)).clamp(fader_min, fader_max);
+                    let rpm = (cut_rpm * centre / (octave * bpm)).clamp(floor, ceiling);
                     let lands = bpm * rpm / cut_rpm;
                     let closeness = zone_closeness(lands * octave, zone);
                     let cents = (1200.0 * (rpm / cut_rpm).log2()).abs();
@@ -1539,38 +1555,37 @@ mod tests {
     }
 
     #[test]
-    fn reach_lands_the_zone_in_the_nearest_octave_and_names_the_rung() {
+    fn reach_never_slows_the_record_and_leans_up_a_little() {
         let reaches = reach(108.0, 45.0, 16.0, 90.0, &[]);
         assert_eq!(reaches.len(), 5);
+        for entry in &reaches {
+            assert!(entry.rpm >= 45.0 - 1e-9, "{} slowed the record to {}", entry.genre, entry.rpm);
+            assert!(entry.rpm <= 45.0 * (1.0 + REACH_UP_LIMIT) + 1e-9, "{} sped the record to {}", entry.genre, entry.rpm);
+            assert!(entry.sub_cents >= -1e-9 && entry.sub_cents <= 1200.0 * (1.0_f64 + REACH_UP_LIMIT).log2() + 1e-6);
+        }
+        // Dubstep on a 108: up 8 % to 116.6 counted, the nearest the window
+        // reaches to 140, felt at 58 under the count — and the grid is the
+        // record's own beat, the heads on the feel's rung.
         let dubstep = reaches.iter().find(|r| r.genre == "dubstep").unwrap();
-        // Counted at 140 is a smaller move than felt at 70, and it is the
-        // same music: the room takes the smaller one.
-        assert!((dubstep.lands_bpm - 140.0).abs() < 0.5, "dubstep lands {}", dubstep.lands_bpm);
-        assert_eq!(dubstep.octave, 1.0);
+        assert!((dubstep.rpm - 45.0 * 1.08).abs() < 1e-6, "dubstep at {}", dubstep.rpm);
         assert_eq!(dubstep.zone, "counted");
-        assert!(dubstep.sub_cents.abs() < 500.0, "dubstep costs {} cents", dubstep.sub_cents);
-        // Landed at 140 counted the body feels 70, and the 140 grid over it
-        // is the record's own beat: the heads have nothing to add for it,
-        // so the rung is the feel's own fixed rung.
-        assert!((dubstep.felt_bpm - 70.0).abs() < 0.5, "dubstep felt at {}", dubstep.felt_bpm);
-        assert!((dubstep.counted_bpm - 140.0).abs() < 0.5);
-        assert_eq!(dubstep.grid_multiple, 2.0);
-        assert!(!dubstep.grid_from_heads && dubstep.grid_reachable);
-        assert!((dubstep.grid_pulse_bpm - 140.0).abs() < 0.5);
-        assert!((dubstep.rung - 1.0 / 3.0).abs() < 1e-9, "dubstep's rung {}", dubstep.rung);
-        // House is felt where it is counted, so its straight eighths are the
-        // heads' to add: the rung is the record's own, 45/(2 × 108), on no
-        // fixed rung, and the heads there add exactly twice the beat.
+        assert!(dubstep.score > 0.5 && dubstep.score < 1.0, "dubstep scores {}", dubstep.score);
+        // House on a 108: up to 116.6, inside its zone the straight way.
         let house = reaches.iter().find(|r| r.genre == "house").unwrap();
-        assert!(house.grid_from_heads && house.grid_reachable);
-        assert!((house.grid_rung - 45.0 / 216.0).abs() < 1e-6, "house's grid rung {}", house.grid_rung);
-        assert!((house.rung - house.grid_rung).abs() < 1e-9);
-        assert!((house.adds_bpm - 2.0 * house.felt_bpm).abs() < 1e-3, "house adds {} over {}", house.adds_bpm, house.felt_bpm);
-        assert!((house.adds_bpm - house.grid_pulse_bpm).abs() < 1e-3);
-        assert!(house.score > 0.8);
-        // A fader that cannot reach the zone says so in the score.
-        let narrow = reach(108.0, 45.0, 44.0, 46.0, &[]);
-        assert!(narrow.iter().find(|r| r.genre == "jungle").unwrap().score < 0.4);
+        assert!((house.lands_bpm - 116.6).abs() < 0.2 && house.score > 0.8, "house lands {} scoring {}", house.lands_bpm, house.score);
+        assert!(house.grid_from_heads && (house.grid_rung - 45.0 / 216.0).abs() < 1e-6, "house's grid rung {}", house.grid_rung);
+        // A record just under a zone is nudged into it: 66 BPM is dubstep's
+        // 70 felt at +6 %.
+        let slow = reach(66.0, 45.0, 16.0, 90.0, &[]);
+        let dubstep = slow.iter().find(|r| r.genre == "dubstep").unwrap();
+        assert!((dubstep.felt_bpm - 70.0).abs() < 0.5 && dubstep.rpm > 45.0, "dubstep at {} felt {}", dubstep.rpm, dubstep.felt_bpm);
+        assert!(dubstep.grid_from_heads, "the heads make the 140");
+        assert!((dubstep.adds_bpm - 140.0).abs() < 1.0, "the heads add {}", dubstep.adds_bpm);
+        assert!(dubstep.score > 0.9);
+        // A fader that cannot go up says so in the score.
+        let narrow = reach(66.0, 45.0, 44.0, 45.0, &[]);
+        let held = narrow.iter().find(|r| r.genre == "dubstep").unwrap();
+        assert!((held.rpm - 45.0).abs() < 1e-9 && held.score < dubstep.score);
     }
 
     /// The fault this table was rewritten for: one felt number an octave
@@ -1590,11 +1605,11 @@ mod tests {
                 assert!(entry.felt_bpm > 0.0);
             }
         }
-        // The record the room was driven on: dubstep at a fader the hand
-        // can hold, not a tenth of the way up it.
+        // The record the room was driven on: dubstep never below the cut,
+        // and counted near 140 at +8 % at most.
         let dubstep = reach(119.8, 45.0, 16.0, 90.0, &[]).into_iter().find(|r| r.genre == "dubstep").unwrap();
-        assert!(dubstep.rpm > 40.0, "dubstep at {} RPM", dubstep.rpm);
-        assert!((dubstep.lands_bpm * dubstep.octave - 140.0).abs() < 5.0);
+        assert!(dubstep.rpm >= 45.0, "dubstep at {} RPM", dubstep.rpm);
+        assert!((dubstep.lands_bpm * dubstep.octave - 140.0).abs() < 15.0, "dubstep counted at {}", dubstep.lands_bpm * dubstep.octave);
     }
 
     /// The tune's own rungs decide between rungs the arithmetic likes
@@ -1654,18 +1669,21 @@ mod tests {
     /// 140 over the 70 the body feels, at whatever RPM the chip lands.
     #[test]
     fn the_grid_rung_is_the_records_own_and_the_heads_add_the_grid_exactly() {
+        // Slowed to 70 it would be dubstep's tempo and a slowed record;
+        // the room does not do that. The record stays at its cut, felt at
+        // its own 84, and the heads make the 168 over it — the half-time
+        // feel from the geometry, at the record's own speed.
         let reaches = reach(84.2, 45.0, 16.0, 90.0, &[]);
         let dubstep = reaches.iter().find(|r| r.genre == "dubstep").unwrap();
-        assert!((dubstep.rpm - 37.4).abs() < 0.1, "dubstep at {} RPM", dubstep.rpm);
-        assert!((dubstep.felt_bpm - 70.0).abs() < 1.0, "dubstep felt at {}", dubstep.felt_bpm);
-        assert!((dubstep.counted_bpm - 140.0).abs() < 1.0);
-        assert!((dubstep.sub_cents + 320.0).abs() < 2.0);
-        assert!(dubstep.grid_from_heads, "the record plays 70; the 140 is the heads'");
+        assert!(dubstep.rpm >= 45.0 && dubstep.rpm <= 45.0 * 1.08 + 1e-9, "dubstep at {} RPM", dubstep.rpm);
+        assert!((dubstep.felt_bpm - 84.2 * dubstep.rpm / 45.0).abs() < 1e-6, "dubstep felt at {}", dubstep.felt_bpm);
+        assert!(dubstep.sub_cents >= 0.0);
+        assert!(dubstep.grid_from_heads, "the heads make the grid");
         assert!((dubstep.grid_rung - 45.0 / (2.0 * 84.2)).abs() < 1e-6, "dubstep's grid rung {}", dubstep.grid_rung);
         assert!(dubstep.grid_reachable);
         assert!((dubstep.rung - dubstep.grid_rung).abs() < 1e-9);
         assert!((dubstep.adds_bpm - 2.0 * dubstep.felt_bpm).abs() < 1e-3, "the heads add {} over {}", dubstep.adds_bpm, dubstep.felt_bpm);
-        assert!((dubstep.adds_bpm - 140.0).abs() < 2.0, "the heads add {}", dubstep.adds_bpm);
+        assert!(dubstep.score < 1.0 && dubstep.score > 0.4, "the chip says the zone is off: {}", dubstep.score);
         assert!(RUNGS.iter().all(|rung| (rung - dubstep.rung).abs() > 1e-3), "the grid rung landed on a fixed rung");
         // Jungle wants sixteenths, ×4 the felt beat: 45/(4 × 84.2) = 0.134
         // when read straight, and still on the ladder.
@@ -1687,7 +1705,7 @@ mod tests {
         // score is halved.
         let slower = reach(55.0, 45.0, 16.0, 90.0, &[]);
         let dub = slower.iter().find(|r| r.genre == "dub").unwrap();
-        assert!(dub.grid_from_heads);
+        assert!(dub.grid_from_heads, "dub on a 55 is felt straight, the heads making the double");
         assert!(!dub.grid_reachable, "dub's grid rung {} on a 55 should be off the ladder", dub.grid_rung);
         assert!(RUNGS.iter().any(|rung| (rung - dub.rung).abs() < 1e-9), "an unreachable grid must fall back to a fixed rung");
         assert!(dub.score <= 0.5 + 1e-9, "an unreachable grid scores {}", dub.score);
