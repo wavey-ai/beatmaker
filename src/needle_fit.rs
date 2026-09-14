@@ -922,6 +922,10 @@ pub fn propose_next_step(
             .copied()
             .filter(unused)
             .max_by(by_fit)
+            // A kit of sixteen needs sixteen different turns; when the rings
+            // near the needle are spent, take the best unused one anywhere on
+            // the side before the ring just taken is allowed round again.
+            .or_else(|| side.iter().filter(unused).max_by(by_fit))
             .or_else(|| candidates.iter().copied().filter(not_last).max_by(by_fit))
     };
     let chosen = match wanted.or_else(fallback) {
