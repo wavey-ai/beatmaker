@@ -897,9 +897,22 @@ pub fn propose_next_step(
     let want_drop = steps_so_far.len() % 2 == 0;
     let turn = context.frames_per_turn;
     let kind_of = |ring: &RingScore| if ring.onset_density >= median { "drop" } else { "skank" };
-    let by_fit = |left: &&RingScore, right: &&RingScore| {
-        left.three_step.partial_cmp(&right.three_step).unwrap_or(std::cmp::Ordering::Equal)
+    // A stable seam remains the main criterion. Genre biases the remaining
+    // choice towards space, regular pulse, or broken transient detail.
+    let density_max = densities.last().copied().unwrap_or(1.0).max(1e-9);
+    let musical_fit = |ring: &RingScore| {
+        let density = (ring.onset_density / density_max).clamp(0.0, 1.0);
+        let character = match target.genre.as_str() {
+            "house" => ring.lock * 0.65 + (1.0 - (density - 0.55).abs()) * 0.35,
+            "dub" => (1.0 - density) * 0.7 + ring.lock * 0.3,
+            "dubstep" => ring.flip * 0.55 + (1.0 - (density - 0.4).abs()) * 0.45,
+            "jungle" => density * 0.6 + ring.flip * 0.4,
+            "footwork" => ring.flip * 0.6 + density * 0.4,
+            _ => ring.three_step,
+        };
+        ring.three_step * 0.8 + character * 0.2
     };
+    let by_fit = |left: &&RingScore, right: &&RingScore| musical_fit(left).total_cmp(&musical_fit(right));
     let unused = |ring: &&RingScore| {
         !steps_so_far.iter().any(|step| same_turn(ring.start_frame, step.start_frame, turn))
     };
