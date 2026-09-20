@@ -41,7 +41,7 @@ const FNV_PRIME: u32 = 0x0100_0193;
 /// The parameter events carry a `field` where one control has several
 /// numbers, so this list grows by naming a field rather than by adding a
 /// type — and the C ABI's flat event struct does not grow with it.
-pub const EVENT_TYPES: [&str; 25] = [
+pub const EVENT_TYPES: [&str; 38] = [
     // The hand, and the fader it plays against.
     "scratch-start",
     "scratch-motion",
@@ -73,6 +73,23 @@ pub const EVENT_TYPES: [&str; 25] = [
     // Clearing an accumulator is an act, not a setting: it is audible, it is
     // not idempotent, and a replay that skipped it would drift.
     "wear-reset",
+    // The acoustics rack. Appended so every schema-five ABI code above stays
+    // fixed while browser and native can retain the controls the engine grew.
+    "surface-gain",
+    "texture-scale",
+    "riaa-speed-tilt",
+    "soft-clip",
+    "riaa-voicing",
+    "vinyl-voicing",
+    "vinyl-voicing-curve",
+    "contact-gain",
+    "dust-gain",
+    "impulse-gain",
+    "wear-gain",
+    "source-texture-gain",
+    // Browser graph state. Native cannot apply this node, but must preserve
+    // and validate it so one shared take remains portable.
+    "compressor",
 ];
 
 /// The `field` names `deck-effect` carries.
@@ -178,7 +195,7 @@ pub struct ScratchPerformanceSchema {
     pub default_replay_seed: u32,
     pub replay_seed_offset_basis: u32,
     pub replay_seed_prime: u32,
-    pub event_types: [&'static str; 25],
+    pub event_types: &'static [&'static str],
     pub presets: [&'static str; 8],
     pub deck_effect_fields: [&'static str; 7],
     pub deck_physics_fields: [&'static str; 2],
@@ -199,7 +216,7 @@ pub fn scratch_performance_schema() -> ScratchPerformanceSchema {
         default_replay_seed: DEFAULT_REPLAY_SEED,
         replay_seed_offset_basis: FNV_OFFSET_BASIS,
         replay_seed_prime: FNV_PRIME,
-        event_types: EVENT_TYPES,
+        event_types: &EVENT_TYPES,
         presets: PRESETS,
         deck_effect_fields: DECK_EFFECT_FIELDS,
         deck_physics_fields: DECK_PHYSICS_FIELDS,
@@ -268,6 +285,32 @@ pub struct ScratchPerformanceInitialState {
     pub fader_curve: String,
     pub high_frequency_acceleration_limit: f64,
     pub stylus_tracing_limit: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_gain: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub texture_scale: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub riaa_speed_tilt: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soft_clip: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub riaa_voicing: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vinyl_voicing: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vinyl_voicing_curve: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contact_gain: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dust_gain: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impulse_gain: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wear_gain: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_texture_gain: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compressor_enabled: Option<bool>,
     /// The record the take was cut on, as the engine had it at punch-in.
     ///
     /// The events say what the hands did; this says what they did it to.
@@ -358,13 +401,18 @@ impl ScratchPerformanceWorld {
         self.free_spin_drive = clamp(self.free_spin_drive, 0.0, 2.0);
         self.vfx_scene = self.vfx_scene.min(9);
         self.vfx_amount = clamp(self.vfx_amount, 0.0, 1.0);
-        self.locked_groove_start = if self.locked_groove_start.is_finite() && self.locked_groove_start >= 0.0 {
-            self.locked_groove_start
-        } else {
-            -1.0
-        };
+        self.locked_groove_start =
+            if self.locked_groove_start.is_finite() && self.locked_groove_start >= 0.0 {
+                self.locked_groove_start
+            } else {
+                -1.0
+            };
         for value in self.groove_wear.iter_mut().chain(self.halo_wear.iter_mut()) {
-            *value = if value.is_finite() { value.clamp(0.0, 1.0) } else { 0.0 };
+            *value = if value.is_finite() {
+                value.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
         }
         self
     }
@@ -422,12 +470,38 @@ pub enum ScratchPerformanceEventType {
     CratePlaybackRate,
     #[serde(rename = "wear-reset")]
     WearReset,
+    #[serde(rename = "surface-gain")]
+    SurfaceGain,
+    #[serde(rename = "texture-scale")]
+    TextureScale,
+    #[serde(rename = "riaa-speed-tilt")]
+    RiaaSpeedTilt,
+    #[serde(rename = "soft-clip")]
+    SoftClip,
+    #[serde(rename = "riaa-voicing")]
+    RiaaVoicing,
+    #[serde(rename = "vinyl-voicing")]
+    VinylVoicing,
+    #[serde(rename = "vinyl-voicing-curve")]
+    VinylVoicingCurve,
+    #[serde(rename = "contact-gain")]
+    ContactGain,
+    #[serde(rename = "dust-gain")]
+    DustGain,
+    #[serde(rename = "impulse-gain")]
+    ImpulseGain,
+    #[serde(rename = "wear-gain")]
+    WearGain,
+    #[serde(rename = "source-texture-gain")]
+    SourceTextureGain,
+    #[serde(rename = "compressor")]
+    Compressor,
 }
 
 impl ScratchPerformanceEventType {
     /// Every type, in `EVENT_TYPES` order — which is the order that gives
     /// each its code on the C ABI.
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 38] = [
         Self::ScratchStart,
         Self::ScratchMotion,
         Self::ScratchEnd,
@@ -453,6 +527,19 @@ impl ScratchPerformanceEventType {
         Self::LoopBusGain,
         Self::CratePlaybackRate,
         Self::WearReset,
+        Self::SurfaceGain,
+        Self::TextureScale,
+        Self::RiaaSpeedTilt,
+        Self::SoftClip,
+        Self::RiaaVoicing,
+        Self::VinylVoicing,
+        Self::VinylVoicingCurve,
+        Self::ContactGain,
+        Self::DustGain,
+        Self::ImpulseGain,
+        Self::WearGain,
+        Self::SourceTextureGain,
+        Self::Compressor,
     ];
 
     /// The type's code on the C ABI: its index in `EVENT_TYPES`. The first
@@ -518,6 +605,11 @@ pub struct ScratchPerformanceEvent {
     pub value: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<bool>,
+    /// Acoustics switches use `enabled` in the web protocol. Kept separate
+    /// from transport `active`; the C replay bridge resolves either to its
+    /// one boolean slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pressure: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -625,6 +717,7 @@ fn normalize_event(
         clicks: None,
         value: None,
         active: None,
+        enabled: None,
         pressure: None,
         contact_count: None,
         pointer_kind: None,
@@ -716,8 +809,7 @@ fn normalize_event(
         // in and rejects what it will not take, so normalisation keeps the
         // name and the number finite rather than duplicating that table and
         // letting the two drift.
-        ScratchPerformanceEventType::DeckEffect
-        | ScratchPerformanceEventType::DeckPhysics => {
+        ScratchPerformanceEventType::DeckEffect | ScratchPerformanceEventType::DeckPhysics => {
             normalized.field = event.field;
             normalized.value = Some(finite(event.value.unwrap_or(0.0), 0.0));
         }
@@ -745,6 +837,29 @@ fn normalize_event(
                 "all".to_owned()
             });
         }
+        ScratchPerformanceEventType::SurfaceGain
+        | ScratchPerformanceEventType::TextureScale
+        | ScratchPerformanceEventType::ContactGain
+        | ScratchPerformanceEventType::DustGain
+        | ScratchPerformanceEventType::ImpulseGain
+        | ScratchPerformanceEventType::WearGain
+        | ScratchPerformanceEventType::SourceTextureGain => {
+            normalized.value = Some(clamp(event.value.unwrap_or(1.0), 0.0, 4.0));
+        }
+        ScratchPerformanceEventType::RiaaSpeedTilt
+        | ScratchPerformanceEventType::SoftClip
+        | ScratchPerformanceEventType::Compressor => {
+            normalized.enabled = Some(event.enabled.or(event.active).unwrap_or(false));
+        }
+        ScratchPerformanceEventType::RiaaVoicing => {
+            normalized.value = Some(clamp(event.value.unwrap_or(1.0), 0.1, 4.0));
+        }
+        ScratchPerformanceEventType::VinylVoicing => {
+            normalized.value = Some(clamp(event.value.unwrap_or(0.0), 0.0, 1.0));
+        }
+        ScratchPerformanceEventType::VinylVoicingCurve => {
+            normalized.value = Some(clamp(event.value.unwrap_or(0.0).round(), 0.0, 2.0));
+        }
     }
     normalized
 }
@@ -752,10 +867,7 @@ fn normalize_event(
 /// The key a coalescing event is replaced on: its type, and the name of the
 /// number it carries where it carries several.
 fn coalesce_key(event: &ScratchPerformanceEvent) -> (ScratchPerformanceEventType, String) {
-    (
-        event.event_type,
-        event.field.clone().unwrap_or_default(),
-    )
+    (event.event_type, event.field.clone().unwrap_or_default())
 }
 
 /// Canonical replay validation and clock conversion. This is intentionally
@@ -890,7 +1002,22 @@ pub fn normalize_scratch_performance(
     initial.high_frequency_acceleration_limit =
         clamp(initial.high_frequency_acceleration_limit, 0.0, 1.0);
     initial.stylus_tracing_limit = clamp(initial.stylus_tracing_limit, 0.0, 1.0);
-    initial.world = initial.world.take().map(ScratchPerformanceWorld::normalized);
+    initial.surface_gain = initial.surface_gain.map(|value| clamp(value, 0.0, 4.0));
+    initial.texture_scale = initial.texture_scale.map(|value| clamp(value, 0.0, 4.0));
+    initial.riaa_voicing = initial.riaa_voicing.map(|value| clamp(value, 0.1, 4.0));
+    initial.vinyl_voicing = initial.vinyl_voicing.map(|value| clamp(value, 0.0, 1.0));
+    initial.vinyl_voicing_curve = initial.vinyl_voicing_curve.map(|value| value.min(2));
+    initial.contact_gain = initial.contact_gain.map(|value| clamp(value, 0.0, 4.0));
+    initial.dust_gain = initial.dust_gain.map(|value| clamp(value, 0.0, 4.0));
+    initial.impulse_gain = initial.impulse_gain.map(|value| clamp(value, 0.0, 4.0));
+    initial.wear_gain = initial.wear_gain.map(|value| clamp(value, 0.0, 4.0));
+    initial.source_texture_gain = initial
+        .source_texture_gain
+        .map(|value| clamp(value, 0.0, 4.0));
+    initial.world = initial
+        .world
+        .take()
+        .map(ScratchPerformanceWorld::normalized);
 
     let derived_duration = events.last().map(|event| event.frame_offset).unwrap_or(0);
     let scaled_duration =
@@ -947,7 +1074,7 @@ mod tests {
         assert_eq!(schema.gate_algorithm_version, 5);
         assert_eq!(schema.maximum_events, 65_536);
         assert_eq!(schema.render_quantum_frames, 128);
-        assert_eq!(schema.event_types.len(), 25);
+        assert_eq!(schema.event_types.len(), 38);
         assert_eq!(schema.deck_effect_fields.len(), 7);
         assert_eq!(schema.wear_scopes[3], "all");
         assert_eq!(schema.field_names.len(), 15);
@@ -994,7 +1121,11 @@ mod tests {
             .filter(|event| event.event_type == ScratchPerformanceEventType::Pitch)
             .collect::<Vec<_>>();
         assert_eq!(pitches.len(), 2, "a quantum should keep one pitch");
-        assert_eq!(pitches[0].value, Some(48.0), "the last value in the quantum wins");
+        assert_eq!(
+            pitches[0].value,
+            Some(48.0),
+            "the last value in the quantum wins"
+        );
         assert_eq!(pitches[1].value, Some(33.0), "the next quantum is its own");
 
         let nudges = normalized
@@ -1026,9 +1157,12 @@ mod tests {
             let event_type = ScratchPerformanceEventType::ALL[index];
             assert_eq!(event_type.name(), *name);
             assert_eq!(event_type.code(), index as u32);
-            assert_eq!(ScratchPerformanceEventType::from_code(index as u32), Some(event_type));
+            assert_eq!(
+                ScratchPerformanceEventType::from_code(index as u32),
+                Some(event_type)
+            );
         }
-        assert_eq!(ScratchPerformanceEventType::from_code(25), None);
+        assert_eq!(ScratchPerformanceEventType::from_code(38), None);
         // The eight codes the phone's bridge already carries do not move.
         assert_eq!(ScratchPerformanceEventType::ScratchStart.code(), 0);
         assert_eq!(ScratchPerformanceEventType::SlipmatResponse.code(), 7);
@@ -1063,18 +1197,31 @@ mod tests {
         });
         let performance: ScratchPerformance = serde_json::from_value(document).unwrap();
         let normalized = normalize_scratch_performance(performance, 48_000.0, 48_000.0).unwrap();
-        let world = normalized.initial_state.world.expect("the world was dropped");
+        let world = normalized
+            .initial_state
+            .world
+            .expect("the world was dropped");
         assert_eq!(world.pressing_seed, 77);
-        assert_eq!(world.eccentricity_mm, 3.0, "eccentricity was not clamped to the engine's");
+        assert_eq!(
+            world.eccentricity_mm, 3.0,
+            "eccentricity was not clamped to the engine's"
+        );
         assert_eq!(world.warp_mm, 0.5);
         assert_eq!(world.gate_sectors, 32);
         assert_eq!(world.vfx_scene, 6);
         assert_eq!(world.vfx_amount, 1.0);
         assert!(!world.surface);
         assert!(world.acoustic, "an unstated effect is on");
-        assert_eq!(world.bearing_friction, 1.0, "an unstated bearing is the stock deck");
+        assert_eq!(
+            world.bearing_friction, 1.0,
+            "an unstated bearing is the stock deck"
+        );
         assert_eq!(world.locked_groove_start, 4800.5);
-        assert_eq!(ScratchPerformanceWorld::default().locked_groove_start, -1.0, "no ring is negative");
+        assert_eq!(
+            ScratchPerformanceWorld::default().locked_groove_start,
+            -1.0,
+            "no ring is negative"
+        );
         assert_eq!(world.groove_wear, vec![0.25, 1.0, 0.0]);
         assert_eq!(world.halo_wear, vec![0.5]);
 
