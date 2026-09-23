@@ -1102,10 +1102,11 @@ pub fn propose_next_step(
             .or_else(|| side.iter().filter(unused).max_by(by_fit))
             .or_else(|| candidates.iter().copied().filter(not_last).max_by(by_fit))
     };
-    let chosen = match wanted.or_else(fallback) {
-        Some(ring) if ring.three_step >= FOUND_THRESHOLD => ring,
-        other => candidates.iter().copied().max_by(by_fit).or(other)?,
-    };
+    // Low-confidence scans still need different source regions. Replacing
+    // an unused fallback with the absolute maximum repeats that same ring.
+    let chosen = wanted
+        .or_else(fallback)
+        .or_else(|| candidates.iter().copied().max_by(by_fit))?;
     let beat_in_bar = if context.frames_per_beat > 0.0 {
         ((chosen.start_frame as f64 / context.frames_per_beat).rem_euclid(4.0)).floor() as u32 + 1
     } else {
@@ -1692,8 +1693,17 @@ mod tests {
 
     #[test]
     fn the_ladder_is_the_engines() {
-        #[cfg(not(feature = "record-player"))]
-        assert_eq!(RUNGS, crate::vinyl_vfx::THREE_NEEDLE_SPACINGS);
+        assert_eq!(
+            RUNGS,
+            [
+                1.0 / 16.0,
+                1.0 / 8.0,
+                3.0 / 16.0,
+                1.0 / 4.0,
+                1.0 / 3.0,
+                3.0 / 8.0
+            ]
+        );
         assert!((rung_amount(1.0 / 3.0) - 0.75).abs() < 1e-9);
         assert_eq!(rung_index(0.34), 4);
         assert_eq!(rung_index(1.0 / 16.0), 0);
@@ -2730,6 +2740,36 @@ mod tests {
         let json = serde_json::to_string(&second).unwrap();
         let back: StepProposal = serde_json::from_str(&json).unwrap();
         assert_eq!(back, second);
+    }
+
+    #[test]
+    fn low_confidence_proposals_use_fresh_regions_before_repeating() {
+        let side: Vec<RingScore> = (0..16)
+            .map(|index| RingScore {
+                start_frame: index * 64_000,
+                three_step: 0.3 - index as f64 * 0.005,
+                lock: 0.1,
+                flip: 0.1,
+                smear: 0.0,
+                onset_density: 0.1,
+            })
+            .collect();
+        let target = reach(120.0, 45.0, 16.0, 90.0, &[])
+            .into_iter()
+            .find(|target| target.genre == "house")
+            .unwrap();
+        let context = ProposalContext {
+            frames_per_turn: 64_000.0,
+            frames_per_beat: 24_000.0,
+        };
+        let mut taken = Vec::new();
+        for _ in 0..16 {
+            let next = propose_next_step(&side, &taken, &target, u64::MAX, context).unwrap();
+            assert!(taken
+                .iter()
+                .all(|step: &StepProposal| step.start_frame != next.start_frame));
+            taken.push(next);
+        }
     }
 
     #[test]

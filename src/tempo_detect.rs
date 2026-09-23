@@ -16,7 +16,11 @@
 
 /// Envelope resolution. 512 frames at 48 kHz is ~10.7 ms per hop, fine enough
 /// to place a beat well inside human tolerance.
-const HOP_FRAMES: usize = 512;
+const HOP_SECONDS: f64 = 512.0 / 48_000.0;
+
+fn hop_frames(sample_rate: f64) -> usize {
+    (sample_rate * HOP_SECONDS).round().max(1.0) as usize
+}
 
 /// Tempo search range.
 pub const MIN_DETECT_BPM: f64 = 60.0;
@@ -78,17 +82,18 @@ fn onset_envelope(samples: &[f32], sample_rate: f64) -> Vec<f64> {
         samples.len()
     };
     let usable = &samples[..limit];
-    let hops = usable.len() / HOP_FRAMES;
+    let hop_frames = hop_frames(sample_rate);
+    let hops = usable.len() / hop_frames;
     if hops < 2 {
         return Vec::new();
     }
 
     let mut loudness = Vec::with_capacity(hops);
     for hop in 0..hops {
-        let start = hop * HOP_FRAMES;
-        let block = &usable[start..start + HOP_FRAMES];
+        let start = hop * hop_frames;
+        let block = &usable[start..start + hop_frames];
         let energy: f64 = block.iter().map(|s| f64::from(*s) * f64::from(*s)).sum();
-        let rms = (energy / HOP_FRAMES as f64).sqrt();
+        let rms = (energy / hop_frames as f64).sqrt();
         loudness.push((1.0 + 1000.0 * rms).ln());
     }
 
@@ -204,7 +209,7 @@ pub fn detect_tempo(
     }
     centre(&mut envelope);
 
-    let hop_seconds = HOP_FRAMES as f64 / sample_rate;
+    let hop_seconds = hop_frames(sample_rate) as f64 / sample_rate;
     // A lag of L hops means a beat every L * hop_seconds.
     let min_lag = ((60.0 / high) / hop_seconds).floor().max(1.0) as usize;
     let max_lag = ((60.0 / low) / hop_seconds).ceil() as usize;
@@ -235,6 +240,26 @@ pub fn detect_tempo(
     // were a measured tempo.
     if best_lag == min_lag || best_lag == max_lag {
         return TempoEstimate::fallback();
+    }
+
+    // Fractional periods split one peak across adjacent lags. Its octave
+    // can land on an integer lag and win despite marking every other beat.
+    // Compare local correlation mass before accepting that slow octave.
+    if 60.0 / (best_lag as f64 * hop_seconds) < 100.0 {
+        let support = |lag: usize| -> f64 {
+            (lag.saturating_sub(1).max(min_lag)..=(lag + 1).min(max_lag))
+                .map(|at| (scores[at] / octave_prior(60.0 / (at as f64 * hop_seconds))).max(0.0))
+                .sum()
+        };
+        let centre = best_lag / 2;
+        let fast = (centre.saturating_sub(1).max(min_lag + 1)..=(centre + 2).min(max_lag - 1))
+            .max_by(|a, b| scores[*a].total_cmp(&scores[*b]));
+        if let Some(fast) = fast {
+            if scores[fast] > 0.0 && support(fast) >= support(best_lag) * 0.88 {
+                best_lag = fast;
+                best_score = scores[fast];
+            }
+        }
     }
 
     // Confidence: how far the winner stands above the mean of the search
@@ -281,11 +306,11 @@ const ONSET_MIN_SPACING_SECONDS: f64 = 0.08;
 /// `max_count` peaks qualify, the strongest survive. Material past the
 /// analysis window contributes no onsets.
 pub fn detect_onsets(samples: &[f32], sample_rate: f64, max_count: usize) -> Vec<f64> {
-    if samples.len() < 2 * HOP_FRAMES
-        || !sample_rate.is_finite()
-        || sample_rate <= 0.0
-        || max_count == 0
-    {
+    if !sample_rate.is_finite() || sample_rate <= 0.0 || max_count == 0 {
+        return Vec::new();
+    }
+    let hop_frames = hop_frames(sample_rate);
+    if samples.len() < 2 * hop_frames {
         return Vec::new();
     }
     let envelope = onset_envelope(samples, sample_rate);
@@ -303,11 +328,11 @@ pub fn detect_onsets(samples: &[f32], sample_rate: f64, max_count: usize) -> Vec
         return Vec::new();
     }
 
-    let spacing_hops = ((ONSET_MIN_SPACING_SECONDS * sample_rate) / HOP_FRAMES as f64)
+    let spacing_hops = ((ONSET_MIN_SPACING_SECONDS * sample_rate) / hop_frames as f64)
         .ceil()
         .max(1.0) as usize;
     // envelope[k] is the rise into hop k + 1, so a peak at k marks the
-    // transient at frame (k + 1) * HOP_FRAMES.
+    // transient at frame (k + 1) * hop_frames.
     let mut peaks: Vec<(usize, f64)> = Vec::new();
     for index in 1..envelope.len() - 1 {
         let value = envelope[index];
@@ -337,7 +362,7 @@ pub fn detect_onsets(samples: &[f32], sample_rate: f64, max_count: usize) -> Vec
     let total_frames = samples.len() as f64;
     peaks
         .into_iter()
-        .map(|(index, _)| (((index + 1) * HOP_FRAMES) as f64 / total_frames).clamp(0.0, 1.0))
+        .map(|(index, _)| (((index + 1) * hop_frames) as f64 / total_frames).clamp(0.0, 1.0))
         .collect()
 }
 
@@ -402,6 +427,21 @@ mod tests {
             "expected ~160, got {}",
             estimate.bpm
         );
+    }
+
+    #[test]
+    fn fractional_tempo_peaks_do_not_fall_into_half_time_at_analysis_rates() {
+        for sample_rate in [12000.0, 22050.0, 48000.0] {
+            for bpm in [90.0, 120.0, 140.0, 160.0, 174.0] {
+                let samples = click_track(bpm, 16.0, sample_rate);
+                let estimate = detect_tempo(&samples, sample_rate, 60.0, 200.0);
+                assert!(
+                    (estimate.bpm - bpm).abs() < 2.5,
+                    "{sample_rate} Hz: expected {bpm}, got {}",
+                    estimate.bpm
+                );
+            }
+        }
     }
 
     #[test]

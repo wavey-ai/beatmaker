@@ -1,4 +1,5 @@
 //! Bounded sample-pattern generation and editing for the beatmaker.
+use crate::beatmaker::rhythm::{self, RecordContext, TurnCycle};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 
@@ -19,8 +20,14 @@ pub fn source_profile(samples: &[f32], sample_rate: f64) -> SourceProfile {
     if samples.len() < 2 || !sample_rate.is_finite() || sample_rate <= 0.0 {
         return SourceProfile::default();
     }
-    let low_alpha = 1.0 - (-2.0 * PI * 180.0 / sample_rate).exp();
-    let high_alpha = 1.0 - (-2.0 * PI * 2200.0 / sample_rate).exp();
+    // Trapezoidal filters preserve the high band's gain at analysis rates.
+    // A one-pole exponential smoother attenuated the high residual at 12 kHz.
+    let coefficient = |frequency: f64| {
+        let g = (PI * frequency.min(sample_rate * 0.45) / sample_rate).tan();
+        g / (1.0 + g)
+    };
+    let low_alpha = coefficient(180.0);
+    let high_alpha = coefficient(2200.0);
     let (mut low_pass, mut high_pass) = (0.0, 0.0);
     let (mut low, mut mid, mut high, mut energy, mut peak) = (0.0, 0.0, 0.0, 0.0, 0.0_f64);
     let hop = (sample_rate * 0.005).round().max(1.0) as usize;
@@ -33,11 +40,15 @@ pub fn source_profile(samples: &[f32], sample_rate: f64) -> SourceProfile {
             } else {
                 0.0
             };
-            low_pass += low_alpha * (value - low_pass);
-            high_pass += high_alpha * (value - high_pass);
-            low += low_pass * low_pass;
-            mid += (high_pass - low_pass).powi(2);
-            high += (value - high_pass).powi(2);
+            let low_delta = low_alpha * (value - low_pass);
+            let high_delta = high_alpha * (value - high_pass);
+            let low_sample = low_pass + low_delta;
+            let high_sample = high_pass + high_delta;
+            low_pass = low_sample + low_delta;
+            high_pass = high_sample + high_delta;
+            low += low_sample * low_sample;
+            mid += (high_sample - low_sample).powi(2);
+            high += (value - high_sample).powi(2);
             energy += value * value;
             block_energy += value * value;
             peak = peak.max(value.abs());
@@ -67,12 +78,57 @@ pub fn source_profile(samples: &[f32], sample_rate: f64) -> SourceProfile {
 pub struct PadProfile {
     pub index: usize,
     pub profile: SourceProfile,
+    #[serde(default)]
+    pub signature: Option<crate::beat_composer::SampleSignature>,
+    #[serde(default = "one")]
+    pub rate: f64,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Note {
     pub step: usize,
     pub velocity: f64,
+    /// Gate multiplier. A ghost and an accent can use different lengths.
+    #[serde(default = "one")]
+    pub length: f64,
+    /// Fractions of one sixteenth note, before swing.
+    #[serde(default)]
+    pub nudge: f64,
+    #[serde(default = "one_usize")]
+    pub repeats: usize,
+    /// Resampling in semitones. Zero preserves the pad's tuning.
+    #[serde(default)]
+    pub pitch: f64,
+}
+impl Note {
+    fn new(step: usize, velocity: f64) -> Self {
+        Self {
+            step,
+            velocity,
+            length: 1.0,
+            nudge: 0.0,
+            repeats: 1,
+            pitch: 0.0,
+        }
+    }
+}
+fn one() -> f64 {
+    1.0
+}
+fn one_usize() -> usize {
+    1
+}
+fn two() -> usize {
+    2
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Origin {
+    Autopilot,
+    Model,
+    #[default]
+    Edited,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -96,6 +152,10 @@ pub struct Pattern {
     pub swing: f64,
     pub variation: u32,
     pub layers: Vec<Layer>,
+    #[serde(default)]
+    pub origin: Origin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<RecordContext>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -105,6 +165,10 @@ pub struct GenerateInput {
     pub pads: Vec<PadProfile>,
     #[serde(default)]
     pub variation: u32,
+    #[serde(default = "two")]
+    pub bars: usize,
+    #[serde(default)]
+    pub record: Option<RecordContext>,
 }
 
 fn finite(value: f64, fallback: f64, low: f64, high: f64) -> f64 {
@@ -115,29 +179,46 @@ fn finite(value: f64, fallback: f64, low: f64, high: f64) -> f64 {
     }
 }
 
+pub fn role_index(name: &str) -> usize {
+    match name {
+        "LOW" | "BASS" => 0,
+        "SNAP" => 1,
+        "TOP" | "PERC" => 2,
+        _ => 3,
+    }
+}
+
 pub fn generate(input: GenerateInput) -> Pattern {
     let genre = match input.genre.as_str() {
-        "house" | "dub" | "dubstep" | "jungle" | "footwork" => input.genre,
+        "house" | "dub" | "dubstep" | "jungle" | "footwork" | "hiphop" | "garage" => input.genre,
         _ => "house".into(),
     };
     let mut pattern = Pattern {
-        schema_version: 1,
+        schema_version: 2,
         genre: genre.clone(),
         bpm: finite(input.bpm, 120.0, 40.0, 220.0),
-        bars: 2,
+        bars: input.bars.clamp(1, 4),
         swing: match genre.as_str() {
             "house" => 0.12,
             "jungle" => 0.08,
             "dub" => 0.16,
+            "hiphop" => 0.24,
+            "garage" => 0.22,
             _ => 0.0,
         },
         variation: input.variation,
         layers: Vec::new(),
+        origin: Origin::Autopilot,
+        record: input.record.filter(RecordContext::valid),
     };
     let mut used = Vec::new();
     for (role, name) in ["LOW", "SNAP", "TOP", "TEXTURE"].iter().enumerate() {
         let rank = |pad: &PadProfile| {
-            let p = &pad.profile;
+            let p = pad
+                .signature
+                .as_ref()
+                .and_then(|s| s.voices.get(role))
+                .map_or(&pad.profile, |voice| &voice.profile);
             match role {
                 0 => p.low * 0.8 + p.transient * 0.2,
                 1 => p.mid * 0.55 + p.transient * 0.45,
@@ -145,100 +226,230 @@ pub fn generate(input: GenerateInput) -> Pattern {
                 _ => p.mid * 0.4 + (1.0 - p.transient) * 0.6,
             }
         };
-        let Some(pad) = input
+        let mut candidates: Vec<_> = input
             .pads
             .iter()
             .filter(|pad| pad.index < 16 && !used.contains(&pad.index))
-            .max_by(|a, b| rank(a).total_cmp(&rank(b)))
-        else {
+            .filter(|pad| {
+                [
+                    pad.profile.low,
+                    pad.profile.mid,
+                    pad.profile.high,
+                    pad.profile.transient,
+                ]
+                .iter()
+                .all(|value| value.is_finite())
+            })
+            .collect();
+        candidates.sort_by(|a, b| rank(b).total_cmp(&rank(a)).then(a.index.cmp(&b.index)));
+        let Some(best) = candidates.first() else {
             break;
         };
-        used.push(pad.index);
-        let base: &[usize] = match (genre.as_str(), role) {
-            ("house", 0) => &[0, 4, 8, 12],
-            ("house", 1) => &[4, 12],
-            ("house", 2) => &[2, 6, 10, 14],
-            ("house", _) => &[7, 15],
-            ("dub", 0) => &[8],
-            ("dub", 1) => &[8],
-            ("dub", 2) => &[0, 2, 4, 6, 8, 10, 12, 14],
-            ("dub", _) => &[2, 6, 10, 14],
-            ("dubstep", 0) => &[0, 6, 11],
-            ("dubstep", 1) => &[8],
-            ("dubstep", 2) => &[0, 2, 4, 6, 8, 10, 12, 14],
-            ("dubstep", _) => &[7, 15],
-            ("jungle", 0) => &[0, 6, 10],
-            ("jungle", 1) => &[4, 12],
-            ("jungle", 2) => &[0, 2, 3, 6, 8, 10, 11, 14],
-            ("jungle", _) => &[7, 9, 15],
-            ("footwork", 0) => &[0, 3, 6, 10, 14],
-            ("footwork", 1) => &[4, 11, 12],
-            ("footwork", 2) => &[0, 2, 5, 8, 10, 13, 15],
-            _ => &[3, 7, 14],
+        // Variations keep the sound's role. Only candidates near the best
+        // score can replace it; unrelated bands cannot enter by chance.
+        let minimum = rank(best) - 0.12;
+        candidates.retain(|pad| rank(pad) >= minimum);
+        candidates.truncate(3);
+        let choice = if input.variation == 0 {
+            0
+        } else {
+            (input.variation as usize + role) % candidates.len()
         };
+        let pad = candidates[choice];
+        used.push(pad.index);
+        let voice = pad.signature.as_ref().and_then(|s| s.voices.get(role));
+        let pitched = role == 3
+            && voice.is_some_and(|v| v.pitch_confidence > 0.82 && v.profile.transient < 0.45);
         let mut notes = Vec::new();
         for bar in 0..pattern.bars {
-            for &step in base {
-                let accent = match role {
-                    0 => {
-                        if step % 4 == 0 {
-                            0.96
-                        } else {
-                            0.78
-                        }
-                    }
-                    1 => 0.9,
-                    2 => {
-                        if step % 4 == 2 {
-                            0.7
-                        } else {
-                            0.46
-                        }
-                    }
-                    _ => 0.48,
-                };
-                notes.push(Note {
-                    step: bar * 16 + step,
-                    velocity: accent,
-                });
-            }
-            if bar == 1 && input.variation % 3 != 0 {
-                let step = match role {
-                    0 => 15,
-                    1 => {
-                        if genre == "jungle" {
-                            14
-                        } else {
-                            11
-                        }
-                    }
-                    2 => 15,
-                    _ => 13,
-                };
-                if !notes.iter().any(|note| note.step == 16 + step) {
-                    notes.push(Note {
-                        step: 16 + step,
-                        velocity: if role == 1 { 0.36 } else { 0.55 },
-                    });
-                }
-            }
-            if bar == 1 && input.variation % 3 == 2 && role >= 2 {
-                notes.retain(|note| note.step != 16 + base[0]);
-            }
+            notes.extend(phrase_bar(&genre, role, bar, input.variation, pitched));
+        }
+        if let Some(cycle) = pattern
+            .record
+            .as_ref()
+            .and_then(|record| rhythm::cycle(record, pad.index, pattern.bpm))
+        {
+            rhythm::shape(
+                &mut notes,
+                role,
+                pattern.bars,
+                &cycle,
+                voice.map_or(pad.profile.onset_ratio, |v| v.offset),
+            );
         }
         notes.sort_by_key(|note| note.step);
+        let step_seconds = 15.0 / pattern.bpm;
+        let seconds = voice.map_or([0.21, 0.145, 0.065, 0.34][role], |v| v.body_seconds)
+            / finite(pad.rate, 1.0, 0.1, 8.0);
         pattern.layers.push(Layer {
             pad: pad.index,
             name: (*name).into(),
-            gain: [0.9, 0.8, 0.55, 0.45][role],
-            gate: [1.7, 1.25, 0.55, 1.0][role],
-            offset: finite(pad.profile.onset_ratio, 0.0, 0.0, 0.9),
+            gain: [0.96, 0.86, 0.5, 0.54][role],
+            gate: (seconds / step_seconds).clamp(0.15, 8.0),
+            offset: finite(
+                voice.map_or(pad.profile.onset_ratio, |v| v.offset),
+                0.0,
+                0.0,
+                0.98,
+            ),
             muted: false,
             solo: false,
             notes,
         });
     }
     pattern
+}
+
+/// Four-bar call, answer, return and turnaround. Downbeats and backbeats
+/// stay fixed; pickups and ghost notes vary around those anchors.
+fn phrase_bar(genre: &str, role: usize, bar: usize, variation: u32, pitched: bool) -> Vec<Note> {
+    let answer = bar % 2 == 1;
+    let turnaround = bar % 4 == 3;
+    let variant = variation as usize % 3;
+    let base: &[usize] = match (genre, role, answer) {
+        ("house", 0, _) => &[0, 4, 8, 12],
+        ("dub", 0, false) => &[8],
+        ("dub", 0, true) => &[6, 8],
+        ("dubstep", 0, false) => &[0, 6, 11],
+        ("dubstep", 0, true) => &[0, 3, 10],
+        ("hiphop", 0, false) => &[0, 7, 10],
+        ("hiphop", 0, true) => &[0, 6, 10, 14],
+        ("garage", 0, false) => &[0, 6, 10],
+        ("garage", 0, true) => &[0, 7, 10, 14],
+        ("jungle", 0, false) => &[0, 6, 10],
+        ("jungle", 0, true) => &[0, 3, 10, 14],
+        ("footwork", 0, false) => &[0, 3, 6, 10],
+        ("footwork", 0, true) => &[0, 3, 8, 11, 14],
+        ("dub" | "dubstep", 1, _) => &[8],
+        ("footwork", 1, true) => &[4, 11, 12],
+        (_, 1, _) => &[4, 12],
+        ("house", 2, _) => &[0, 2, 4, 6, 8, 10, 12, 14],
+        ("jungle", 2, false) => &[0, 2, 3, 6, 8, 10, 11, 14],
+        ("jungle", 2, true) => &[0, 2, 5, 6, 8, 10, 13, 14],
+        ("footwork", 2, false) => &[0, 2, 5, 8, 10, 13],
+        ("footwork", 2, true) => &[0, 3, 5, 8, 11, 13, 15],
+        (_, 2, _) => &[0, 2, 4, 6, 8, 10, 12, 14],
+        ("dub", _, _) => &[2, 6, 10, 14],
+        (_, _, false) => &[0, 6, 10],
+        (_, _, true) => &[2, 7, 14],
+    };
+    let mut notes = Vec::new();
+    for (index, &step) in base.iter().enumerate() {
+        // The hook leaves the last beat of its turnaround for the drums.
+        if turnaround && role == 3 && step >= 12 {
+            continue;
+        }
+        let velocity = match role {
+            0 => {
+                if step % 4 == 0 {
+                    0.97
+                } else {
+                    0.76
+                }
+            }
+            1 => {
+                if step == 11 {
+                    0.42
+                } else {
+                    0.91
+                }
+            }
+            2 => {
+                if step % 4 == 2 {
+                    0.69
+                } else if step % 2 == 1 {
+                    0.34
+                } else {
+                    0.47
+                }
+            }
+            _ => {
+                if index == 0 {
+                    0.8
+                } else {
+                    0.58
+                }
+            }
+        };
+        let mut note = Note::new(bar * 16 + step, velocity);
+        note.length = match role {
+            0 => {
+                if step % 4 == 0 {
+                    1.0
+                } else {
+                    0.73
+                }
+            }
+            1 => {
+                if step == 11 {
+                    0.5
+                } else {
+                    1.0
+                }
+            }
+            2 => {
+                if step % 4 == 2 {
+                    1.12
+                } else {
+                    0.64
+                }
+            }
+            _ => {
+                if index == 0 {
+                    1.25
+                } else {
+                    0.6
+                }
+            }
+        };
+        note.nudge = match (genre, role) {
+            ("hiphop", 1) => 0.09,
+            ("hiphop" | "dub", 3) => 0.06,
+            (_, 2) if step % 4 == 0 => 0.015 * ((bar + index + variant) % 3) as f64,
+            _ => 0.0,
+        };
+        if pitched {
+            note.pitch = match (bar % 4, index) {
+                (0 | 2, 1) => 7.0,
+                (1 | 3, 1) => -12.0,
+                (2, 2) => 12.0,
+                _ => 0.0,
+            };
+        }
+        notes.push(note);
+    }
+    let pickup = match role {
+        0 if genre != "house" && answer && variant == 1 => Some(15),
+        1 if genre != "dub" && (answer || variant == 2) => Some(if genre == "dubstep" {
+            7
+        } else if variant == 1 {
+            3
+        } else {
+            11
+        }),
+        2 if answer || variant == 1 => Some(if turnaround { 15 } else { 7 }),
+        _ => None,
+    };
+    if let Some(step) = pickup {
+        if !notes.iter().any(|note| note.step % 16 == step) {
+            let mut note = Note::new(bar * 16 + step, if role == 1 { 0.29 } else { 0.4 });
+            note.length = 0.5;
+            notes.push(note);
+        }
+    }
+    if turnaround && (role == 1 || role == 2) {
+        let step = if role == 1 { 14 } else { 15 };
+        notes.retain(|note| note.step % 16 != step);
+        let mut fill = Note::new(bar * 16 + step, if role == 1 { 0.52 } else { 0.59 });
+        fill.repeats = if genre == "footwork" && role == 2 {
+            3
+        } else {
+            2
+        };
+        fill.length = 0.7;
+        notes.push(fill);
+    }
+    notes
 }
 
 #[derive(Deserialize)]
@@ -248,6 +459,9 @@ pub fn generate(input: GenerateInput) -> Pattern {
     rename_all_fields = "camelCase"
 )]
 pub enum Action {
+    SetRecord {
+        record: Option<RecordContext>,
+    },
     SetTempo {
         bpm: f64,
     },
@@ -302,6 +516,16 @@ pub struct EditInput {
 
 pub fn edit(input: EditInput) -> Pattern {
     let mut pattern = input.pattern;
+    if matches!(
+        &input.action,
+        Action::ToggleStep { .. }
+            | Action::Record { .. }
+            | Action::RecordAt { .. }
+            | Action::ClearLayer { .. }
+            | Action::AddLayer { .. }
+    ) {
+        pattern.origin = Origin::Edited;
+    }
     pattern.bars = pattern.bars.clamp(1, 4);
     pattern.layers.truncate(MAX_LAYERS);
     if let Action::RecordAt {
@@ -335,25 +559,26 @@ pub fn edit(input: EditInput) -> Pattern {
         });
     }
     match input.action {
+        Action::SetRecord { record } => pattern.record = record.filter(RecordContext::valid),
         Action::VaryLayer { layer } => {
             if layer < pattern.layers.len() {
                 pattern.variation = pattern.variation.wrapping_add(1);
-                let generated = generate(GenerateInput {
-                    genre: pattern.genre.clone(),
-                    bpm: pattern.bpm,
-                    variation: pattern.variation,
-                    pads: (0..4)
-                        .map(|index| PadProfile {
-                            index,
-                            profile: SourceProfile::default(),
-                        })
-                        .collect(),
-                });
-                let generated = edit(EditInput {
-                    pattern: generated,
-                    action: Action::SetBars { bars: pattern.bars },
-                });
-                pattern.layers[layer].notes = generated.layers[layer.min(3)].notes.clone();
+                let voice = &pattern.layers[layer];
+                let role = role_index(&voice.name);
+                let pitched = voice.notes.iter().any(|note| note.pitch != 0.0);
+                let mut notes: Vec<_> = (0..pattern.bars)
+                    .flat_map(|bar| {
+                        phrase_bar(&pattern.genre, role, bar, pattern.variation, pitched)
+                    })
+                    .collect();
+                if let Some(cycle) = pattern
+                    .record
+                    .as_ref()
+                    .and_then(|record| rhythm::cycle(record, voice.pad, pattern.bpm))
+                {
+                    rhythm::shape(&mut notes, role, pattern.bars, &cycle, voice.offset);
+                }
+                pattern.layers[layer].notes = notes;
             }
         }
         Action::SetTempo { bpm } => pattern.bpm = finite(bpm, 120.0, 40.0, 220.0),
@@ -366,7 +591,7 @@ pub fn edit(input: EditInput) -> Pattern {
                 for shift in (old..pattern.bars * 16).step_by(old) {
                     layer.notes.extend(notes.iter().map(|n| Note {
                         step: n.step + shift,
-                        velocity: n.velocity,
+                        ..n.clone()
                     }));
                 }
             }
@@ -376,10 +601,7 @@ pub fn edit(input: EditInput) -> Pattern {
                 if let Some(index) = layer.notes.iter().position(|n| n.step == step) {
                     layer.notes.remove(index);
                 } else {
-                    layer.notes.push(Note {
-                        step,
-                        velocity: 0.85,
-                    });
+                    layer.notes.push(Note::new(step, 0.85));
                 }
             }
         }
@@ -396,10 +618,9 @@ pub fn edit(input: EditInput) -> Pattern {
             }
             if let Some(layer) = pattern.layers.iter_mut().find(|layer| layer.pad == pad) {
                 layer.notes.retain(|n| n.step != step);
-                layer.notes.push(Note {
-                    step,
-                    velocity: finite(velocity, 0.8, 0.01, 1.0),
-                });
+                layer
+                    .notes
+                    .push(Note::new(step, finite(velocity, 0.8, 0.01, 1.0)));
             }
         }
         Action::SetLayer {
@@ -463,7 +684,7 @@ fn empty_layer(pad: usize) -> Layer {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Hit {
     pub layer: usize,
@@ -474,8 +695,10 @@ pub struct Hit {
     pub velocity: f64,
     pub gain: f64,
     pub offset: f64,
+    #[serde(default = "one")]
+    pub rate: f64,
 }
-#[derive(Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Timeline {
     pub step_seconds: f64,
@@ -483,6 +706,8 @@ pub struct Timeline {
     pub step_times: Vec<f64>,
     pub hits: Vec<Hit>,
     pub auditions: Vec<Hit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turn_cycles: Vec<TurnCycle>,
 }
 
 /// The live scheduler and saved session use identical note times and gates.
@@ -523,6 +748,7 @@ pub fn timeline(pattern: Pattern) -> Timeline {
             velocity: 1.0,
             gain: finite(layer.gain, 0.8, 0.0, 1.0) * headroom,
             offset: finite(layer.offset, 0.0, 0.0, 0.99),
+            rate: 1.0,
         });
         if layer.muted || (solo && !layer.solo) {
             continue;
@@ -535,21 +761,44 @@ pub fn timeline(pattern: Pattern) -> Timeline {
         notes.sort_by_key(|note| note.step);
         notes.dedup_by_key(|note| note.step);
         for (i, note) in notes.iter().enumerate() {
-            let start = at(note.step);
+            let start = (at(note.step) + finite(note.nudge, 0.0, -0.2, 0.2) * step_seconds)
+                .clamp(0.0, duration_seconds - 0.001);
             let end = notes
                 .get(i + 1)
-                .map(|next| at(next.step))
+                .map(|next| {
+                    (at(next.step) + finite(next.nudge, 0.0, -0.2, 0.2) * step_seconds)
+                        .max(start + 0.001)
+                })
                 .unwrap_or(duration_seconds);
-            hits.push(Hit {
-                layer: index,
-                pad: layer.pad,
-                step: note.step,
-                at: start,
-                duration: (finite(layer.gate, 1.0, 0.15, 8.0) * step_seconds).min(end - start),
-                velocity: finite(note.velocity, 0.8, 0.01, 1.0),
-                gain: finite(layer.gain, 0.8, 0.0, 1.0) * headroom,
-                offset: finite(layer.offset, 0.0, 0.0, 0.99),
-            });
+            let repeats = note.repeats.clamp(1, 4);
+            let interval = ((end - start).min(step_seconds) / repeats as f64).max(0.001);
+            for repeat in 0..repeats {
+                let repeat_start = start + repeat as f64 * interval;
+                hits.push(Hit {
+                    layer: index,
+                    pad: layer.pad,
+                    step: note.step,
+                    at: repeat_start,
+                    duration: (finite(layer.gate, 1.0, 0.15, 8.0)
+                        * finite(note.length, 1.0, 0.2, 4.0)
+                        * step_seconds)
+                        .min(if repeats > 1 {
+                            interval * 0.92
+                        } else {
+                            end - start
+                        })
+                        .min(duration_seconds - repeat_start),
+                    velocity: finite(note.velocity, 0.8, 0.01, 1.0)
+                        * if repeats > 1 {
+                            0.72 + 0.28 * repeat as f64 / (repeats - 1) as f64
+                        } else {
+                            1.0
+                        },
+                    gain: finite(layer.gain, 0.8, 0.0, 1.0) * headroom,
+                    offset: finite(layer.offset, 0.0, 0.0, 0.99),
+                    rate: 2.0_f64.powf(finite(note.pitch, 0.0, -12.0, 12.0) / 12.0),
+                });
+            }
         }
     }
     hits.sort_by(|a, b| a.at.total_cmp(&b.at).then(a.layer.cmp(&b.layer)));
@@ -559,5 +808,13 @@ pub fn timeline(pattern: Pattern) -> Timeline {
         step_times: (0..steps).map(at).collect(),
         hits,
         auditions,
+        turn_cycles: pattern.record.as_ref().map_or_else(Vec::new, |record| {
+            pattern
+                .layers
+                .iter()
+                .take(MAX_LAYERS)
+                .filter_map(|layer| rhythm::cycle(record, layer.pad, pattern.bpm))
+                .collect()
+        }),
     }
 }

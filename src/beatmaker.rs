@@ -1,13 +1,9 @@
-//! The BEATMAKER's document and its reducer.
+//! Shared Beatmaker record sampling and MPC composition.
 //!
-//! A room where the person spins a record, locks grooves and plays with
-//! the RPM, and an autopilot scores the ring, finds its beat, names the
-//! rung and proposes the next step. The room's state — the steps, the
-//! target, the proposal — lives here and moves only through
-//! `transition_beatmaker`, as the REMIX arrangement and the kit do; the
-//! web and the phone hold a document and ask for the next one, and decide
-//! nothing musical. Three rules the reducer keeps: a step is only ever a
-//! ring the hand locked; the autopilot only proposes; a bar is a take.
+//! The reducer owns record steps, targets, and proposals. The source API
+//! uses that reducer for both interactive and automated pad deals.
+//! The pattern composer and finite arranger share pad signatures and one
+//! musical clock. Platform clients supply controls, storage, and playback.
 
 use serde::{Deserialize, Serialize};
 
@@ -15,6 +11,12 @@ use crate::needle_fit::{
     self, ProposalContext, Reach, RingScore, Step, StepKind, StepProposal, StepsPerformance, RUNGS,
 };
 use crate::scratch_performance_schema::ScratchPerformanceWorld;
+
+pub mod programme;
+pub mod rhythm;
+pub mod source;
+pub use crate::beat_composer as composer;
+pub use crate::beat_pattern as pattern;
 
 pub const BEATMAKER_SCHEMA_VERSION: u32 = 1;
 /// A bar's worth of platter steps, as the lane shows them.
@@ -92,7 +94,11 @@ impl BeatmakerDocument {
     /// was pressed. Both are working state — the side is around a thousand
     /// rows — and neither reopens the beat for editing.
     pub fn kept(&self) -> Self {
-        Self { side: Vec::new(), proposal: None, ..self.clone() }
+        Self {
+            side: Vec::new(),
+            proposal: None,
+            ..self.clone()
+        }
     }
 
     fn platter_proposals(&self) -> Vec<StepProposal> {
@@ -111,7 +117,11 @@ impl BeatmakerDocument {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum BeatmakerAction {
     /// A genre chip: the reach that names the RPM and the rung.
     SetTarget {
@@ -141,20 +151,56 @@ pub enum BeatmakerAction {
         needles: Option<bool>,
     },
     /// The proposal on the lane, taken as the next step.
-    TakeProposal { id: String, score: RingScore, #[serde(default)] needles: Option<bool> },
-    SetStepKind { id: String, step_kind: StepKind },
-    SetStepRung { id: String, rung: f64 },
-    SetStepRpm { id: String, rpm: f64 },
-    SetStepTurns { id: String, turns: u32 },
-    SetStepGlide { id: String, glide: u32 },
-    SetStepSwing { id: String, swing: f64 },
-    SetStepNeedles { id: String, needles: bool },
-    SetStepWobble { id: String, depth: f64, hz: f64 },
-    RemoveStep { id: String },
+    TakeProposal {
+        id: String,
+        score: RingScore,
+        #[serde(default)]
+        needles: Option<bool>,
+    },
+    SetStepKind {
+        id: String,
+        step_kind: StepKind,
+    },
+    SetStepRung {
+        id: String,
+        rung: f64,
+    },
+    SetStepRpm {
+        id: String,
+        rpm: f64,
+    },
+    SetStepTurns {
+        id: String,
+        turns: u32,
+    },
+    SetStepGlide {
+        id: String,
+        glide: u32,
+    },
+    SetStepSwing {
+        id: String,
+        swing: f64,
+    },
+    SetStepNeedles {
+        id: String,
+        needles: bool,
+    },
+    SetStepWobble {
+        id: String,
+        depth: f64,
+        hz: f64,
+    },
+    RemoveStep {
+        id: String,
+    },
     Clear,
     /// The side's rings, scored, and where the needle is: the autopilot
     /// says what it would take next.
-    Propose { side: Vec<RingScore>, needle_frame: u64, context: ProposalContext },
+    Propose {
+        side: Vec<RingScore>,
+        needle_frame: u64,
+        context: ProposalContext,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -175,11 +221,19 @@ pub struct BeatmakerTransition {
 /// rung and the last: a record's own division of a turn is on no fixed
 /// rung, and snapping it to one put the heads back off the beat.
 fn clamp_rung(rung: f64) -> f64 {
-    if rung.is_finite() { rung.clamp(needle_fit::RUNG_MINIMUM, needle_fit::RUNG_MAXIMUM) } else { RUNGS[4] }
+    if rung.is_finite() {
+        rung.clamp(needle_fit::RUNG_MINIMUM, needle_fit::RUNG_MAXIMUM)
+    } else {
+        RUNGS[4]
+    }
 }
 
 fn clamp_rpm(rpm: f64) -> f64 {
-    if rpm.is_finite() { rpm.clamp(16.0, 90.0) } else { 45.0 }
+    if rpm.is_finite() {
+        rpm.clamp(16.0, 90.0)
+    } else {
+        45.0
+    }
 }
 
 fn clamp_turns(turns: u32) -> u32 {
@@ -191,7 +245,11 @@ fn needles_out() -> bool {
 }
 
 fn clamp_swing(swing: f64) -> f64 {
-    if swing.is_finite() { swing.clamp(-needle_fit::SWING_TURNS, needle_fit::SWING_TURNS) } else { 0.0 }
+    if swing.is_finite() {
+        swing.clamp(-needle_fit::SWING_TURNS, needle_fit::SWING_TURNS)
+    } else {
+        0.0
+    }
 }
 
 /// WOBBLE's two, held to the ceilings the compile holds them to.
@@ -203,8 +261,16 @@ fn clamp_swing(swing: f64) -> f64 {
 /// sounds is the bug this room is easiest to write.
 fn clamp_wobble(depth: f64, hz: f64) -> (f64, f64) {
     (
-        if depth.is_finite() { depth.clamp(0.0, needle_fit::WOBBLE_DEPTH_MAXIMUM) } else { 0.0 },
-        if hz.is_finite() { hz.clamp(0.0, needle_fit::WOBBLE_HZ_MAXIMUM) } else { 0.0 },
+        if depth.is_finite() {
+            depth.clamp(0.0, needle_fit::WOBBLE_DEPTH_MAXIMUM)
+        } else {
+            0.0
+        },
+        if hz.is_finite() {
+            hz.clamp(0.0, needle_fit::WOBBLE_HZ_MAXIMUM)
+        } else {
+            0.0
+        },
     )
 }
 
@@ -222,20 +288,44 @@ pub fn transition_beatmaker(input: BeatmakerTransitionInput) -> BeatmakerTransit
     }
     let before = document.clone();
     match input.action {
-        BeatmakerAction::SetTarget { genre, fader_min_rpm, fader_max_rpm, rung_fits } => {
-            let reaches =
-                needle_fit::reach(document.bpm, document.cut_rpm, fader_min_rpm, fader_max_rpm, &rung_fits);
+        BeatmakerAction::SetTarget {
+            genre,
+            fader_min_rpm,
+            fader_max_rpm,
+            rung_fits,
+        } => {
+            let reaches = needle_fit::reach(
+                document.bpm,
+                document.cut_rpm,
+                fader_min_rpm,
+                fader_max_rpm,
+                &rung_fits,
+            );
             document.target = reaches.into_iter().find(|reach| reach.genre == genre);
         }
-        BeatmakerAction::LockRing { id, score, rung, rpm, step_kind, turns, needles } => {
+        BeatmakerAction::LockRing {
+            id,
+            score,
+            rung,
+            rpm,
+            step_kind,
+            turns,
+            needles,
+        } => {
             if document.steps.len() < MAXIMUM_STEPS && !id.is_empty() {
                 let target = document.target.as_ref();
                 document.steps.push(BeatmakerStep {
                     id,
                     kind: step_kind.unwrap_or(StepKind::Platter),
                     ring_start_frame: score.start_frame,
-                    rung: clamp_rung(rung.or_else(|| target.map(|reach| reach.rung)).unwrap_or(RUNGS[4])),
-                    rpm: clamp_rpm(rpm.or_else(|| target.map(|reach| reach.rpm)).unwrap_or(document.cut_rpm)),
+                    rung: clamp_rung(
+                        rung.or_else(|| target.map(|reach| reach.rung))
+                            .unwrap_or(RUNGS[4]),
+                    ),
+                    rpm: clamp_rpm(
+                        rpm.or_else(|| target.map(|reach| reach.rpm))
+                            .unwrap_or(document.cut_rpm),
+                    ),
                     turns: clamp_turns(turns.unwrap_or(1)),
                     swing: 0.0,
                     needles: needles.unwrap_or(true),
@@ -329,7 +419,11 @@ pub fn transition_beatmaker(input: BeatmakerTransitionInput) -> BeatmakerTransit
             document.steps.clear();
             document.proposal = None;
         }
-        BeatmakerAction::Propose { side, needle_frame, context } => {
+        BeatmakerAction::Propose {
+            side,
+            needle_frame,
+            context,
+        } => {
             document.side = side;
             document.proposal = document.target.as_ref().and_then(|target| {
                 needle_fit::propose_next_step(
@@ -390,9 +484,23 @@ pub struct BeatmakerPerformanceInput {
 }
 
 pub fn beatmaker_performance(input: BeatmakerPerformanceInput) -> StepsPerformance {
-    let id = input.id.filter(|id| !id.is_empty()).unwrap_or_else(|| "beatmaker".to_owned());
-    let name = input.name.filter(|name| !name.is_empty()).unwrap_or_else(|| "BEATMAKER".to_owned());
-    document_to_performance_rated(&input.document, input.world, input.sample_rate, input.source_sample_rate.unwrap_or(input.sample_rate), input.native_rpm, &id, &name)
+    let id = input
+        .id
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| "beatmaker".to_owned());
+    let name = input
+        .name
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "BEATMAKER".to_owned());
+    document_to_performance_rated(
+        &input.document,
+        input.world,
+        input.sample_rate,
+        input.source_sample_rate.unwrap_or(input.sample_rate),
+        input.native_rpm,
+        &id,
+        &name,
+    )
 }
 
 /// The bar as a log: the document's steps through `steps_to_performance`.
@@ -404,7 +512,15 @@ pub fn document_to_performance(
     id: &str,
     name: &str,
 ) -> StepsPerformance {
-    document_to_performance_rated(document, world, sample_rate, sample_rate, native_rpm, id, name)
+    document_to_performance_rated(
+        document,
+        world,
+        sample_rate,
+        sample_rate,
+        native_rpm,
+        id,
+        name,
+    )
 }
 
 pub fn document_to_performance_rated(
@@ -432,7 +548,15 @@ pub fn document_to_performance_rated(
             wobble_hz: step.wobble_hz,
         })
         .collect();
-    needle_fit::steps_to_performance_rated(&steps, world, sample_rate, source_sample_rate, native_rpm, id, name)
+    needle_fit::steps_to_performance_rated(
+        &steps,
+        world,
+        sample_rate,
+        source_sample_rate,
+        native_rpm,
+        id,
+        name,
+    )
 }
 
 // MARK: The contract document
@@ -537,11 +661,41 @@ pub fn beatmaker_document() -> BeatmakerContract {
         rung_titles: ["1/16", "1/8", "3/16", "1/4", "1/3", "3/8"],
         rung_amounts,
         genres: vec![
-            BeatmakerGenre { id: "dubstep", title: "DUBSTEP", counted_bpm: [138.0, 142.0], felt_bpm: [69.0, 71.0], feel: "flip" },
-            BeatmakerGenre { id: "dub", title: "DUB", counted_bpm: [70.0, 80.0], felt_bpm: [70.0, 80.0], feel: "lock" },
-            BeatmakerGenre { id: "house", title: "HOUSE", counted_bpm: [120.0, 128.0], felt_bpm: [120.0, 128.0], feel: "lock" },
-            BeatmakerGenre { id: "footwork", title: "FOOTWORK", counted_bpm: [158.0, 162.0], felt_bpm: [79.0, 81.0], feel: "flip" },
-            BeatmakerGenre { id: "jungle", title: "JUNGLE", counted_bpm: [165.0, 175.0], felt_bpm: [82.5, 87.5], feel: "lock" },
+            BeatmakerGenre {
+                id: "dubstep",
+                title: "DUBSTEP",
+                counted_bpm: [138.0, 142.0],
+                felt_bpm: [69.0, 71.0],
+                feel: "flip",
+            },
+            BeatmakerGenre {
+                id: "dub",
+                title: "DUB",
+                counted_bpm: [70.0, 80.0],
+                felt_bpm: [70.0, 80.0],
+                feel: "lock",
+            },
+            BeatmakerGenre {
+                id: "house",
+                title: "HOUSE",
+                counted_bpm: [120.0, 128.0],
+                felt_bpm: [120.0, 128.0],
+                feel: "lock",
+            },
+            BeatmakerGenre {
+                id: "footwork",
+                title: "FOOTWORK",
+                counted_bpm: [158.0, 162.0],
+                felt_bpm: [79.0, 81.0],
+                feel: "flip",
+            },
+            BeatmakerGenre {
+                id: "jungle",
+                title: "JUNGLE",
+                counted_bpm: [165.0, 175.0],
+                felt_bpm: [82.5, 87.5],
+                feel: "lock",
+            },
         ],
         step_count: STEP_COUNT,
         maximum_steps: MAXIMUM_STEPS,
@@ -592,7 +746,14 @@ mod tests {
     use super::*;
 
     fn ring(start_frame: u64, three_step: f64, onset_density: f64) -> RingScore {
-        RingScore { start_frame, three_step, lock: 0.0, flip: 0.0, smear: 0.0, onset_density }
+        RingScore {
+            start_frame,
+            three_step,
+            lock: 0.0,
+            flip: 0.0,
+            smear: 0.0,
+            onset_density,
+        }
     }
 
     fn run(document: BeatmakerDocument, action: BeatmakerAction) -> BeatmakerTransition {
@@ -600,10 +761,14 @@ mod tests {
         // and camelCase on the way — the variants' fields as well as the
         // documents'.
         let json = serde_json::to_string(&BeatmakerTransitionInput { document, action }).unwrap();
-        assert!(!json.contains('_'), "snake_case crossed the boundary: {json}");
+        assert!(
+            !json.contains('_'),
+            "snake_case crossed the boundary: {json}"
+        );
         let input: BeatmakerTransitionInput = serde_json::from_str(&json).unwrap();
         let out = transition_beatmaker(input);
-        let round: BeatmakerTransition = serde_json::from_str(&serde_json::to_string(&out).unwrap()).unwrap();
+        let round: BeatmakerTransition =
+            serde_json::from_str(&serde_json::to_string(&out).unwrap()).unwrap();
         assert_eq!(round, out);
         out
     }
@@ -625,82 +790,309 @@ mod tests {
         // Dubstep on a 108 is counted at 116.6, up 8 % and no more: the grid
         // is the record's own beat and the rung is the feel's fixed one.
         assert!(target.grid_reachable && !target.grid_from_heads);
-        assert!(target.rpm >= 45.0 && target.rpm <= 45.0 * 1.08 + 1e-9, "the target's speed {}", target.rpm);
-        assert!((target.rung - 1.0 / 3.0).abs() < 1e-9, "the target's rung {}", target.rung);
+        assert!(
+            target.rpm >= 45.0 && target.rpm <= 45.0 * 1.08 + 1e-9,
+            "the target's speed {}",
+            target.rpm
+        );
+        assert!(
+            (target.rung - 1.0 / 3.0).abs() < 1e-9,
+            "the target's rung {}",
+            target.rung
+        );
         // House on the same record needs the heads for its eighths, at the
         // record's own rung 45/(2 × 108), on no fixed rung — and a step laid
         // under that aim carries it exactly.
-        let house = run(out.document.clone(), BeatmakerAction::SetTarget { genre: "house".into(), fader_min_rpm: 16.0, fader_max_rpm: 90.0, rung_fits: Vec::new() });
+        let house = run(
+            out.document.clone(),
+            BeatmakerAction::SetTarget {
+                genre: "house".into(),
+                fader_min_rpm: 16.0,
+                fader_max_rpm: 90.0,
+                rung_fits: Vec::new(),
+            },
+        );
         let aim = house.document.target.clone().expect("a target");
         assert!(aim.grid_from_heads && aim.grid_reachable);
-        assert!((aim.rung - 45.0 / 216.0).abs() < 1e-6, "house's rung {}", aim.rung);
-        let laid = run(house.document, BeatmakerAction::LockRing { id: "h".into(), score: ring(64_000, 0.9, 0.4), rung: None, rpm: None, step_kind: None, turns: None, needles: None });
-        assert!((laid.document.steps[0].rung - aim.rung).abs() < 1e-9, "the step's rung {} is not the aim's", laid.document.steps[0].rung);
+        assert!(
+            (aim.rung - 45.0 / 216.0).abs() < 1e-6,
+            "house's rung {}",
+            aim.rung
+        );
+        let laid = run(
+            house.document,
+            BeatmakerAction::LockRing {
+                id: "h".into(),
+                score: ring(64_000, 0.9, 0.4),
+                rung: None,
+                rpm: None,
+                step_kind: None,
+                turns: None,
+                needles: None,
+            },
+        );
+        assert!(
+            (laid.document.steps[0].rung - aim.rung).abs() < 1e-9,
+            "the step's rung {} is not the aim's",
+            laid.document.steps[0].rung
+        );
 
-        let out = run(out.document, BeatmakerAction::LockRing { id: "s1".into(), score: ring(64_000, 0.9, 0.4), rung: None, rpm: None, step_kind: None, turns: None, needles: None });
+        let out = run(
+            out.document,
+            BeatmakerAction::LockRing {
+                id: "s1".into(),
+                score: ring(64_000, 0.9, 0.4),
+                rung: None,
+                rpm: None,
+                step_kind: None,
+                turns: None,
+                needles: None,
+            },
+        );
         assert!(out.changed);
         assert_eq!(out.document.steps.len(), 1);
         assert_eq!(out.document.steps[0].rung, target.rung);
         assert_eq!(out.document.steps[0].rpm, target.rpm);
         assert_eq!(out.document.steps[0].turns, 1);
 
-        let side: Vec<RingScore> = (0..8).map(|i| ring(i * 64_000, if i % 2 == 0 { 0.8 } else { 0.4 }, if i % 2 == 0 { 0.3 } else { 0.05 })).collect();
-        let context = ProposalContext { frames_per_turn: 64_000.0, frames_per_beat: 26_666.0 };
-        let out = run(out.document, BeatmakerAction::Propose { side, needle_frame: 64_000, context });
+        let side: Vec<RingScore> = (0..8)
+            .map(|i| {
+                ring(
+                    i * 64_000,
+                    if i % 2 == 0 { 0.8 } else { 0.4 },
+                    if i % 2 == 0 { 0.3 } else { 0.05 },
+                )
+            })
+            .collect();
+        let context = ProposalContext {
+            frames_per_turn: 64_000.0,
+            frames_per_beat: 26_666.0,
+        };
+        let out = run(
+            out.document,
+            BeatmakerAction::Propose {
+                side,
+                needle_frame: 64_000,
+                context,
+            },
+        );
         assert!(out.changed);
         let proposal = out.document.proposal.clone().expect("a proposal");
         assert_ne!(proposal.start_frame, 64_000, "never the ring just taken");
         assert!(proposal.reason.contains("fit"));
 
-        let out = run(out.document, BeatmakerAction::TakeProposal { id: "s2".into(), score: ring(proposal.start_frame, 0.8, 0.3), needles: None });
+        let out = run(
+            out.document,
+            BeatmakerAction::TakeProposal {
+                id: "s2".into(),
+                score: ring(proposal.start_frame, 0.8, 0.3),
+                needles: None,
+            },
+        );
         assert!(out.changed);
         assert_eq!(out.document.steps.len(), 2);
         assert!(out.document.proposal.is_none(), "a taken proposal is spent");
 
-        let out = run(out.document, BeatmakerAction::SetStepKind { id: "s2".into(), step_kind: StepKind::Bed });
+        let out = run(
+            out.document,
+            BeatmakerAction::SetStepKind {
+                id: "s2".into(),
+                step_kind: StepKind::Bed,
+            },
+        );
         assert!(out.changed);
-        let out = run(out.document, BeatmakerAction::SetStepTurns { id: "s2".into(), turns: 99 });
+        let out = run(
+            out.document,
+            BeatmakerAction::SetStepTurns {
+                id: "s2".into(),
+                turns: 99,
+            },
+        );
         assert_eq!(out.document.steps[1].turns, MAXIMUM_TURNS);
-        let out = run(out.document, BeatmakerAction::SetStepRung { id: "s1".into(), rung: 0.19 });
-        assert!((out.document.steps[0].rung - 0.19).abs() < 1e-9, "a rung is any spacing the heads can stand at");
-        let out = run(out.document, BeatmakerAction::SetStepRung { id: "s1".into(), rung: 0.9 });
-        assert!((out.document.steps[0].rung - 3.0 / 8.0).abs() < 1e-9, "and no further than the last rung");
-        let out = run(out.document, BeatmakerAction::SetStepRpm { id: "s1".into(), rpm: 200.0 });
+        let out = run(
+            out.document,
+            BeatmakerAction::SetStepRung {
+                id: "s1".into(),
+                rung: 0.19,
+            },
+        );
+        assert!(
+            (out.document.steps[0].rung - 0.19).abs() < 1e-9,
+            "a rung is any spacing the heads can stand at"
+        );
+        let out = run(
+            out.document,
+            BeatmakerAction::SetStepRung {
+                id: "s1".into(),
+                rung: 0.9,
+            },
+        );
+        assert!(
+            (out.document.steps[0].rung - 3.0 / 8.0).abs() < 1e-9,
+            "and no further than the last rung"
+        );
+        let out = run(
+            out.document,
+            BeatmakerAction::SetStepRpm {
+                id: "s1".into(),
+                rpm: 200.0,
+            },
+        );
         assert_eq!(out.document.steps[0].rpm, 90.0);
-        let unchanged = run(out.document.clone(), BeatmakerAction::SetStepRpm { id: "nope".into(), rpm: 40.0 });
+        let unchanged = run(
+            out.document.clone(),
+            BeatmakerAction::SetStepRpm {
+                id: "nope".into(),
+                rpm: 40.0,
+            },
+        );
         assert!(!unchanged.changed);
 
-        let bar = document_to_performance(&out.document, ScratchPerformanceWorld::default(), 48_000.0, 45.0, "bar", "BAR");
+        let bar = document_to_performance(
+            &out.document,
+            ScratchPerformanceWorld::default(),
+            48_000.0,
+            45.0,
+            "bar",
+            "BAR",
+        );
         assert_eq!(bar.beds.len(), 1);
-        assert_eq!(bar.performance.events.iter().filter(|e| e.event_type.name() == "locked-groove").count(), 1);
-        assert!(crate::scratch_performance_schema::normalize_scratch_performance(bar.performance, 48_000.0, 48_000.0).is_ok());
+        assert_eq!(
+            bar.performance
+                .events
+                .iter()
+                .filter(|e| e.event_type.name() == "locked-groove")
+                .count(),
+            1
+        );
+        assert!(
+            crate::scratch_performance_schema::normalize_scratch_performance(
+                bar.performance,
+                48_000.0,
+                48_000.0
+            )
+            .is_ok()
+        );
 
         // GLIDE, SWING and THREE NEEDLES are the step's own, and each is
         // held inside what a step can carry.
-        let out = run(out.document, BeatmakerAction::SetStepTurns { id: "s1".into(), turns: 4 });
-        let out = run(out.document, BeatmakerAction::SetStepGlide { id: "s1".into(), glide: 99 });
-        assert_eq!(out.document.steps[0].glide, 4, "a glide cannot outrun its step");
-        let out = run(out.document, BeatmakerAction::SetStepTurns { id: "s1".into(), turns: 2 });
-        assert_eq!(out.document.steps[0].glide, 2, "shortening the step shortens the glide");
-        let out = run(out.document, BeatmakerAction::SetStepSwing { id: "s1".into(), swing: 9.0 });
+        let out = run(
+            out.document,
+            BeatmakerAction::SetStepTurns {
+                id: "s1".into(),
+                turns: 4,
+            },
+        );
+        let out = run(
+            out.document,
+            BeatmakerAction::SetStepGlide {
+                id: "s1".into(),
+                glide: 99,
+            },
+        );
+        assert_eq!(
+            out.document.steps[0].glide, 4,
+            "a glide cannot outrun its step"
+        );
+        let out = run(
+            out.document,
+            BeatmakerAction::SetStepTurns {
+                id: "s1".into(),
+                turns: 2,
+            },
+        );
+        assert_eq!(
+            out.document.steps[0].glide, 2,
+            "shortening the step shortens the glide"
+        );
+        let out = run(
+            out.document,
+            BeatmakerAction::SetStepSwing {
+                id: "s1".into(),
+                swing: 9.0,
+            },
+        );
         assert!((out.document.steps[0].swing - needle_fit::SWING_TURNS).abs() < 1e-9);
-        assert!(out.document.steps[0].needles, "a step is laid with the heads out");
-        let out = run(out.document, BeatmakerAction::SetStepNeedles { id: "s1".into(), needles: false });
+        assert!(
+            out.document.steps[0].needles,
+            "a step is laid with the heads out"
+        );
+        let out = run(
+            out.document,
+            BeatmakerAction::SetStepNeedles {
+                id: "s1".into(),
+                needles: false,
+            },
+        );
         assert!(!out.document.steps[0].needles);
         // WOBBLE is the step's own too, held to the compile's ceilings, and
         // the document says what will be played.
-        let out = run(out.document, BeatmakerAction::SetStepWobble { id: "s1".into(), depth: 0.5, hz: 20.0 });
+        let out = run(
+            out.document,
+            BeatmakerAction::SetStepWobble {
+                id: "s1".into(),
+                depth: 0.5,
+                hz: 20.0,
+            },
+        );
         assert!(out.changed);
-        assert!((out.document.steps[0].wobble_depth - needle_fit::WOBBLE_DEPTH_MAXIMUM).abs() < 1e-9);
+        assert!(
+            (out.document.steps[0].wobble_depth - needle_fit::WOBBLE_DEPTH_MAXIMUM).abs() < 1e-9
+        );
         assert!((out.document.steps[0].wobble_hz - needle_fit::WOBBLE_HZ_MAXIMUM).abs() < 1e-9);
-        let out = run(out.document, BeatmakerAction::SetStepWobble { id: "s1".into(), depth: 0.06, hz: 1.0 });
+        let out = run(
+            out.document,
+            BeatmakerAction::SetStepWobble {
+                id: "s1".into(),
+                depth: 0.06,
+                hz: 1.0,
+            },
+        );
         assert!((out.document.steps[0].wobble_depth - 0.06).abs() < 1e-9);
-        let out = run(out.document, BeatmakerAction::SetStepGlide { id: "s1".into(), glide: 0 });
-        let wobbling = document_to_performance(&out.document, ScratchPerformanceWorld::default(), 48_000.0, 45.0, "wob", "WOB");
-        assert!(wobbling.performance.events.iter().filter(|e| e.event_type.name() == "pitch").count() >= 48, "the wobble reached the take");
-        let bare = document_to_performance(&out.document, ScratchPerformanceWorld::default(), 48_000.0, 45.0, "bare", "BARE");
-        let vfx = bare.performance.events.iter().find(|e| e.event_type.name() == "vinyl-vfx").unwrap();
-        assert_eq!(vfx.scene, Some(0), "the heads stay in when the room had them in");
+        let out = run(
+            out.document,
+            BeatmakerAction::SetStepGlide {
+                id: "s1".into(),
+                glide: 0,
+            },
+        );
+        let wobbling = document_to_performance(
+            &out.document,
+            ScratchPerformanceWorld::default(),
+            48_000.0,
+            45.0,
+            "wob",
+            "WOB",
+        );
+        assert!(
+            wobbling
+                .performance
+                .events
+                .iter()
+                .filter(|e| e.event_type.name() == "pitch")
+                .count()
+                >= 48,
+            "the wobble reached the take"
+        );
+        let bare = document_to_performance(
+            &out.document,
+            ScratchPerformanceWorld::default(),
+            48_000.0,
+            45.0,
+            "bare",
+            "BARE",
+        );
+        let vfx = bare
+            .performance
+            .events
+            .iter()
+            .find(|e| e.event_type.name() == "vinyl-vfx")
+            .unwrap();
+        assert_eq!(
+            vfx.scene,
+            Some(0),
+            "the heads stay in when the room had them in"
+        );
 
         // What is kept beside a take is the bar, not the working state.
         let mut working = out.document.clone();
@@ -709,7 +1101,10 @@ mod tests {
         assert!(kept.side.is_empty() && kept.proposal.is_none());
         assert_eq!(kept.steps, working.steps);
 
-        let out = run(out.document, BeatmakerAction::RemoveStep { id: "s1".into() });
+        let out = run(
+            out.document,
+            BeatmakerAction::RemoveStep { id: "s1".into() },
+        );
         assert_eq!(out.document.steps.len(), 1);
         let out = run(out.document, BeatmakerAction::Clear);
         assert!(out.document.steps.is_empty() && out.changed);
@@ -721,7 +1116,10 @@ mod tests {
         assert_eq!(contract.rungs, RUNGS);
         assert!((contract.rung_amounts[4] - 0.75).abs() < 1e-9);
         assert_eq!(contract.wobble_depths[0], 0.0);
-        assert!(contract.wobble_rates.iter().all(|hz| *hz <= contract.wobble_hz_maximum));
+        assert!(contract
+            .wobble_rates
+            .iter()
+            .all(|hz| *hz <= contract.wobble_hz_maximum));
         assert_eq!(contract.genres.len(), 5);
         let json = serde_json::to_string(&contract).unwrap();
         assert!(json.contains("\"rungTitles\""));
