@@ -170,48 +170,140 @@ pub struct Programme {
     pub turn_cycles: Vec<super::rhythm::TurnCycle>,
 }
 
-/// TUNE ONLY is sampled, never a linear pass. It quotes short, bar-aligned
-/// windows drawn from across the tune and leaves the rest of each bar to the
-/// chops, so the source never plays on for long and each quote arrives as a
-/// new sample with its own faded transition.
-fn tune_windows(
-    duration: f64,
-    beat: f64,
-    source_start: f64,
-    source_bar: f64,
-    source_offset: f64,
-    max_start: f64,
-    variation: u32,
-) -> Vec<SourceWindow> {
-    let bar = beat * 4.0;
-    let length = (beat * 2.0).min(bar);
-    let snap = |position: f64| {
-        let bars = ((position - source_offset) / source_bar).round();
-        (bars * source_bar + source_offset).clamp(0.0, max_start)
-    };
-    let candidates: Vec<f64> = [0.0, 1.0, -1.0, 2.0, -2.0]
+/// The tune's real phrases, read off the source's own energy: contiguous
+/// passages that hold above the tune's average, merged across small dips,
+/// snapped to the source bar grid and cut to 2–8 bars. These are the
+/// substantial statements TUNE ONLY plays; a fixed slice is not a phrase.
+fn tune_phrases(analysis: &Analysis, source_bar: f64, source_offset: f64) -> Vec<(f64, f64)> {
+    let duration = bound(analysis.duration, 0.0, 0.0, 600.0);
+    if duration < source_bar * 2.0 || analysis.energy.is_empty() {
+        return Vec::new();
+    }
+    let fps = bound(analysis.energy_fps, 20.0, 1.0, 1000.0);
+    let energy: Vec<f64> = analysis
+        .energy
         .iter()
-        .map(|step| snap(source_start + step * source_bar))
+        .take(600_000)
+        .map(|value| bound(*value, 0.0, 0.0, 1.0))
         .collect();
-    let mut windows = Vec::new();
-    let mut at = 0.0;
-    let mut index = 0u32;
-    while at < duration - beat * 0.25 {
-        // Every fourth bar keeps to the chops: a quote never runs into the
-        // next, and the tune always has space to breathe.
-        if (index.wrapping_add(variation)) % 4 != 3 {
-            let pick = (index.wrapping_mul(3).wrapping_add(variation)) as usize % candidates.len();
-            let window = length.min(duration - at);
-            if window >= beat * 0.5 {
-                windows.push(SourceWindow {
-                    at,
-                    source_start: candidates[pick],
-                    duration: window,
-                });
+    let mean = energy.iter().sum::<f64>() / energy.len() as f64;
+    let threshold = mean * 1.02;
+    let mut regions: Vec<(usize, usize)> = Vec::new();
+    let mut from: Option<usize> = None;
+    for (index, value) in energy.iter().enumerate() {
+        if *value >= threshold {
+            if from.is_none() {
+                from = Some(index);
+            }
+        } else if let Some(start) = from.take() {
+            regions.push((start, index));
+        }
+    }
+    if let Some(start) = from {
+        regions.push((start, energy.len()));
+    }
+    // A breath inside a phrase is not a new phrase: merge across a bar.
+    let bar_frames = source_bar * fps;
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for region in regions {
+        if let Some(last) = merged.last_mut() {
+            if (region.0 as f64 - last.1 as f64) < bar_frames {
+                last.1 = region.1;
+                continue;
             }
         }
+        merged.push(region);
+    }
+    let mut phrases = Vec::new();
+    for (start, end) in merged {
+        let start_seconds = start as f64 / fps;
+        let bars = ((end as f64 / fps - start_seconds) / source_bar).round().max(0.0);
+        if bars < 2.0 {
+            continue;
+        }
+        let mut at = ((start_seconds - source_offset) / source_bar).round() * source_bar + source_offset;
+        let mut remaining = bars.min(64.0);
+        while remaining >= 2.0 {
+            let take = remaining.min(8.0);
+            let length = take * source_bar;
+            if at + length > duration + 1e-6 {
+                at = (duration - length).max(0.0);
+                if at + length > duration + 1e-6 {
+                    break;
+                }
+            }
+            phrases.push((at, length));
+            at += length;
+            remaining -= take;
+        }
+    }
+    phrases
+}
+
+/// TUNE ONLY is the whole tune, sampled: the detected phrases, opened on the
+/// hook and answered by the others in turn, each placed as a substantial
+/// window with a short chop gap and faded transitions between. The tune is
+/// never read start to end, and a phrase is never a fragment.
+fn tune_windows(
+    analysis: &Analysis,
+    duration: f64,
+    beat: f64,
+    source_bar: f64,
+    source_offset: f64,
+    variation: u32,
+) -> Vec<SourceWindow> {
+    let phrases = tune_phrases(analysis, source_bar, source_offset);
+    if phrases.is_empty() {
+        return Vec::new();
+    }
+    let fps = bound(analysis.energy_fps, 20.0, 1.0, 1000.0);
+    let score = |(at, length): (f64, f64)| {
+        let from = ((at * fps).floor() as usize).min(analysis.energy.len());
+        let to = (((at + length) * fps).ceil() as usize).min(analysis.energy.len());
+        if to <= from {
+            return 0.0;
+        }
+        analysis.energy[from..to]
+            .iter()
+            .map(|value| bound(*value, 0.0, 0.0, 1.0))
+            .sum::<f64>()
+            / (to - from) as f64
+    };
+    let mut ranked: Vec<(f64, (f64, f64))> = phrases.iter().map(|phrase| (score(*phrase), *phrase)).collect();
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let hook = ranked[0].1;
+    let mut rest: Vec<(f64, f64)> = ranked.into_iter().skip(1).map(|(_, phrase)| phrase).collect();
+    if rest.len() > 1 {
+        let count = rest.len();
+        rest.rotate_left((variation as usize) % count);
+    }
+    // Call-and-response: the hook opens the tune and answers every other
+    // phrase, so the tune is stated, left, and stated again.
+    let mut playlist = Vec::new();
+    for phrase in rest {
+        playlist.push(hook);
+        playlist.push(phrase);
+    }
+    if playlist.is_empty() {
+        playlist.push(hook);
+    }
+    let gap = beat * 2.0;
+    let mut windows = Vec::new();
+    let mut at = 0.0;
+    let mut index = 0usize;
+    while at < duration - beat * 0.25 && index < 64 {
+        let phrase = playlist[index % playlist.len()];
+        let length = phrase.1.min(duration - at);
+        // A phrase is a phrase: never place a fragment.
+        if length >= source_bar * 2.0 {
+            windows.push(SourceWindow {
+                at,
+                source_start: phrase.0,
+                duration: length,
+            });
+        }
+        at += length + gap;
         index += 1;
-        at += bar;
     }
     windows
 }
@@ -251,12 +343,11 @@ pub fn arrange(mut input: ArrangeInput) -> Programme {
         });
     let source_windows = match input.soundtrack_preset {
         Some(SoundtrackPreset::Tune) => tune_windows(
+            &input.analysis,
             duration,
             beat,
-            source_start,
             source_bar,
             source_offset,
-            max_start,
             input.pattern.variation,
         ),
         _ => Vec::new(),
@@ -615,21 +706,54 @@ pub fn render(
 mod tests {
     use super::*;
 
+    fn analysis_with(energy: Vec<f64>) -> Analysis {
+        Analysis {
+            duration: energy.len() as f64 / 20.0,
+            bpm: 120.0,
+            beat_offset: 0.0,
+            energy_fps: 20.0,
+            energy,
+            profile: SourceProfile::default(),
+        }
+    }
+
     #[test]
-    fn tune_windows_are_short_and_leave_space() {
-        let windows = tune_windows(15.0, 0.5, 8.0, 2.0, 0.0, 60.0, 0);
-        assert!(!windows.is_empty());
-        assert!(windows.iter().all(|w| w.duration <= 1.0 + 1e-9));
+    fn tune_phrases_are_substantial_and_bar_aligned() {
+        // Two loud six-second statements with a quiet five-second gap.
+        let mut energy = vec![0.05; 20 * 24];
+        for frame in (40..=160).chain(280..=400) {
+            energy[frame] = 0.6;
+        }
+        let analysis = analysis_with(energy);
+        let phrases = tune_phrases(&analysis, 2.0, 0.0);
+        assert_eq!(phrases.len(), 2, "the two loud passages are two phrases");
+        for (at, length) in &phrases {
+            assert!(*length >= 4.0 - 1e-9, "a phrase is at least two bars");
+            assert!((*at - at.round()).abs() < 1e-9, "phrases sit on the bar grid");
+        }
+    }
+
+    #[test]
+    fn tune_windows_open_on_the_hook_and_alternate_phrases() {
+        let mut energy = vec![0.05; 20 * 24];
+        for frame in (40..=160).chain(280..=400) {
+            energy[frame] = 0.6;
+        }
+        let analysis = analysis_with(energy);
+        let windows = tune_windows(&analysis, 15.0, 0.5, 2.0, 0.0, 0);
+        assert!(windows.len() >= 2, "the tune is stated and answered");
+        // Every window is a whole phrase, never a fragment.
+        assert!(windows.iter().all(|w| w.duration >= 4.0 - 1e-9));
         assert!(windows
             .iter()
             .all(|w| w.at >= 0.0 && w.at + w.duration <= 15.0 + 1e-9));
-        // Every fourth bar keeps to the chops, so a quote never runs on.
-        let quoted: Vec<i64> = windows.iter().map(|w| (w.at / 2.0).round() as i64).collect();
-        assert!(!quoted.contains(&3));
-        // The quotes move around the tune instead of tracking it linearly.
-        assert!(windows
-            .iter()
-            .any(|w| w.source_start != windows[0].source_start));
+        // It opens on a detected phrase, not the top of the source.
+        assert!(windows[0].source_start > 0.5);
+        // Call and response: the two phrases alternate rather than run on.
+        assert_ne!(
+            windows[0].source_start.round() as i64,
+            windows[1].source_start.round() as i64
+        );
     }
 
     #[test]
