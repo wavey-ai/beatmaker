@@ -402,6 +402,11 @@ pub fn deal(input: DealInput) -> Result<Deal, String> {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PadsInput {
+    #[serde(default)]
+    pub instrument: bool,
+    #[serde(default)]
+    pub variation: u32,
+    #[serde(default)]
     pub steps: Vec<BeatmakerStep>,
     pub cut_rpm: f64,
 }
@@ -437,6 +442,14 @@ pub fn pads(
     let frames = samples.len() / channels;
     let frames_per_turn = f64::from(sample_rate) * 60.0 / input.cut_rpm;
     let stride = f64::from(sample_rate) / rate;
+    if input.instrument {
+        let mut pads =
+            super::instrument::build(&signal, rate, sample_rate, frames, input.variation)?;
+        for pad in &mut pads {
+            pad.ring = pad.start_frame as f64 / frames_per_turn;
+        }
+        return Ok(pads);
+    }
     input
         .steps
         .iter()

@@ -12,6 +12,7 @@ use crate::needle_fit::{
 };
 use crate::scratch_performance_schema::ScratchPerformanceWorld;
 
+mod instrument;
 pub mod programme;
 pub mod rhythm;
 pub mod source;

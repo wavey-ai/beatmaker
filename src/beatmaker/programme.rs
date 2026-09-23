@@ -217,11 +217,14 @@ fn tune_phrases(analysis: &Analysis, source_bar: f64, source_offset: f64) -> Vec
     let mut phrases = Vec::new();
     for (start, end) in merged {
         let start_seconds = start as f64 / fps;
-        let bars = ((end as f64 / fps - start_seconds) / source_bar).round().max(0.0);
+        let bars = ((end as f64 / fps - start_seconds) / source_bar)
+            .round()
+            .max(0.0);
         if bars < 2.0 {
             continue;
         }
-        let mut at = ((start_seconds - source_offset) / source_bar).round() * source_bar + source_offset;
+        let mut at =
+            ((start_seconds - source_offset) / source_bar).round() * source_bar + source_offset;
         let mut remaining = bars.min(64.0);
         while remaining >= 2.0 {
             let take = remaining.min(8.0);
@@ -269,10 +272,17 @@ fn tune_windows(
             .sum::<f64>()
             / (to - from) as f64
     };
-    let mut ranked: Vec<(f64, (f64, f64))> = phrases.iter().map(|phrase| (score(*phrase), *phrase)).collect();
+    let mut ranked: Vec<(f64, (f64, f64))> = phrases
+        .iter()
+        .map(|phrase| (score(*phrase), *phrase))
+        .collect();
     ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
     let hook = ranked[0].1;
-    let mut rest: Vec<(f64, f64)> = ranked.into_iter().skip(1).map(|(_, phrase)| phrase).collect();
+    let mut rest: Vec<(f64, f64)> = ranked
+        .into_iter()
+        .skip(1)
+        .map(|(_, phrase)| phrase)
+        .collect();
     if rest.len() > 1 {
         let count = rest.len();
         rest.rotate_left((variation as usize) % count);
@@ -501,8 +511,14 @@ pub struct AuditionInput {
 }
 
 pub fn audition(input: AuditionInput) -> Soundtrack {
+    let prepared = input.pad.role.is_some()
+        && input
+            .pattern
+            .as_ref()
+            .is_none_or(|pattern| pattern.record.is_none());
     let hit = input
         .pattern
+        .filter(|_| !prepared)
         .and_then(|pattern| {
             beat_pattern::timeline(pattern)
                 .auditions
@@ -526,7 +542,10 @@ pub fn audition(input: AuditionInput) -> Soundtrack {
             rate: 1.0,
         });
     Soundtrack {
-        duration: hit.duration.min(1.5).max(0.01),
+        duration: hit
+            .duration
+            .min(if prepared { 10.0 } else { 1.5 })
+            .max(0.01),
         source_start: 0.0,
         chop_mix: 1.0,
         mix_cues: Vec::new(),
@@ -729,7 +748,10 @@ mod tests {
         assert_eq!(phrases.len(), 2, "the two loud passages are two phrases");
         for (at, length) in &phrases {
             assert!(*length >= 4.0 - 1e-9, "a phrase is at least two bars");
-            assert!((*at - at.round()).abs() < 1e-9, "phrases sit on the bar grid");
+            assert!(
+                (*at - at.round()).abs() < 1e-9,
+                "phrases sit on the bar grid"
+            );
         }
     }
 

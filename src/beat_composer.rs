@@ -379,6 +379,7 @@ pub fn request(input: RequestInput) -> Result<Packet, String> {
         Keep kitId, requestId, bpm, genre and bars exactly as requested. The clock is 4/4, 16 steps per bar, zero-based steps across the whole phrase. \
         Write a recognisable groove: stable kick anchors, a clear backbeat or half-time snare, alternating hat accents, quiet ghosts, a repeating chop motif, an answering phrase, and one restrained final-bar fill. \
         Leave space. Do not put a roll on every hit. A four-bar phrase should develop through call, answer, return and turnaround. Respect the requested intention and cadence.\n\
+        Sample duration is independent of record revolutions. Compose varied short transient instrument hits, then leave space for complementary vocal or musical sample layers. Do not force samples into a 1.33-second loop. Only explicitly supplied target.record describes locked-groove performance. \
         Select offsets from each pad's voices (LOW, SNAP, TOP, TEXTURE). offset is a fraction of that pad, never seconds. \
         gate is in sixteenth notes; choose it from voice.bodySeconds / pad.rate / (15 / bpm). Use short gates for drums. \
         Notes: step is an integer; velocity 0.01..1; length is a 0.2..4 gate multiplier; nudge is -0.2..0.2 sixteenth notes; \
@@ -612,6 +613,7 @@ pub fn programme(request: &ComposerRequest, pattern: &Pattern) -> Programme {
 pub fn profiles(pads: &[ComposerPad]) -> Vec<PadProfile> {
     pads.iter()
         .map(|pad| PadProfile {
+            role: None,
             index: pad.index,
             profile: pad.signature.profile.clone(),
             signature: Some(pad.signature.clone()),

@@ -35,3 +35,16 @@ live here; platform and product integration stay with the host.
 ```sh
 cargo test
 ```
+
+## Composition instruments and locked grooves
+
+`source::pads` accepts `instrument: true` and a deterministic `variation` to
+build a varied kit from attacks across the source. It selects short LOW/SNAP/TOP
+voices plus separate CHOP fragments. Source crops and playback rates are
+independent of record RPM; geometry only locates them in the source display.
+The returned role, waveform and signature describe the actual playable crop.
+Pass those roles into `beat_pattern::generate` for an instrument with separate
+sample layers. Instrument patterns omit `record` and therefore have no turn
+cycle shaping. Keep the original `steps` path for explicit locked grooves and
+historical programmes. The host must retain the matching kit variation when
+switching between compositions.

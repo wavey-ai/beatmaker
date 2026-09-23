@@ -76,6 +76,8 @@ pub fn source_profile(samples: &[f32], sample_rate: f64) -> SourceProfile {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PadProfile {
+    #[serde(default)]
+    pub role: Option<String>,
     pub index: usize,
     pub profile: SourceProfile,
     #[serde(default)]
@@ -211,8 +213,10 @@ pub fn generate(input: GenerateInput) -> Pattern {
         origin: Origin::Autopilot,
         record: input.record.filter(RecordContext::valid),
     };
+    let prepared = input.pads.iter().any(|pad| pad.role.is_some());
     let mut used = Vec::new();
     for (role, name) in ["LOW", "SNAP", "TOP", "TEXTURE"].iter().enumerate() {
+        let role_name = if prepared && role == 3 { "CHOP" } else { name };
         let rank = |pad: &PadProfile| {
             let p = pad
                 .signature
@@ -230,6 +234,7 @@ pub fn generate(input: GenerateInput) -> Pattern {
             .pads
             .iter()
             .filter(|pad| pad.index < 16 && !used.contains(&pad.index))
+            .filter(|pad| !prepared || pad.role.as_deref() == Some(role_name))
             .filter(|pad| {
                 [
                     pad.profile.low,
@@ -243,7 +248,7 @@ pub fn generate(input: GenerateInput) -> Pattern {
             .collect();
         candidates.sort_by(|a, b| rank(b).total_cmp(&rank(a)).then(a.index.cmp(&b.index)));
         let Some(best) = candidates.first() else {
-            break;
+            continue;
         };
         // Variations keep the sound's role. Only candidates near the best
         // score can replace it; unrelated bands cannot enter by chance.
@@ -283,7 +288,7 @@ pub fn generate(input: GenerateInput) -> Pattern {
             / finite(pad.rate, 1.0, 0.1, 8.0);
         pattern.layers.push(Layer {
             pad: pad.index,
-            name: (*name).into(),
+            name: role_name.into(),
             gain: [0.96, 0.86, 0.5, 0.54][role],
             gate: (seconds / step_seconds).clamp(0.15, 8.0),
             offset: finite(
@@ -296,6 +301,38 @@ pub fn generate(input: GenerateInput) -> Pattern {
             solo: false,
             notes,
         });
+    }
+    if prepared {
+        // An answering sample layer is separate from the transient instrument.
+        // It fills deliberate gaps, without replacing drum anchors.
+        let samples: Vec<_> = input
+            .pads
+            .iter()
+            .filter(|pad| pad.role.as_deref() == Some("CHOP") && !used.contains(&pad.index))
+            .collect();
+        if !samples.is_empty() {
+            let pad = samples[input.variation as usize % samples.len()];
+            let seconds = pad.signature.as_ref().map_or(0.3, |s| s.seconds) / pad.rate.max(0.1);
+            let gate = (seconds / (15.0 / pattern.bpm)).clamp(0.15, 8.0);
+            let notes = (0..pattern.bars)
+                .filter(|bar| bar % 2 == 1)
+                .map(|bar| {
+                    let mut note = Note::new(bar * 16 + 11, 0.65);
+                    note.length = (seconds / (gate * 15.0 / pattern.bpm)).clamp(0.2, 4.0);
+                    note
+                })
+                .collect();
+            pattern.layers.push(Layer {
+                pad: pad.index,
+                name: "CHOP".into(),
+                gain: 0.42,
+                gate,
+                offset: 0.0,
+                muted: false,
+                solo: false,
+                notes,
+            });
+        }
     }
     pattern
 }
