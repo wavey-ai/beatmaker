@@ -104,6 +104,25 @@ pub struct ArrangeInput {
     pub source_placement: Option<SourcePlacement>,
     #[serde(default = "one")]
     pub chop_mix: f64,
+    #[serde(default)]
+    pub soundtrack_preset: Option<SoundtrackPreset>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SoundtrackPreset {
+    Chops,
+    ChopTune,
+    Tune,
+    Build,
+    TuneToChops,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MixCue {
+    pub at: f64,
+    pub chop_mix: f64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -127,6 +146,8 @@ pub struct Programme {
     pub beat: f64,
     pub source_start: f64,
     pub chop_mix: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mix_cues: Vec<MixCue>,
     pub hits: Vec<ProgrammeHit>,
     pub sections: Vec<Section>,
     pub pattern: Pattern,
@@ -187,6 +208,48 @@ pub fn arrange(mut input: ArrangeInput) -> Programme {
             name: (*name).into(),
         })
         .collect();
+    let mix_cues = match input.soundtrack_preset {
+        None => Vec::new(),
+        Some(SoundtrackPreset::Chops) => vec![MixCue {
+            at: 0.0,
+            chop_mix: 1.0,
+        }],
+        Some(SoundtrackPreset::ChopTune) => vec![MixCue {
+            at: 0.0,
+            chop_mix: 0.65,
+        }],
+        Some(SoundtrackPreset::Tune) => vec![MixCue {
+            at: 0.0,
+            chop_mix: 0.0,
+        }],
+        Some(SoundtrackPreset::Build) => vec![
+            MixCue {
+                at: 0.0,
+                chop_mix: 1.0,
+            },
+            MixCue {
+                at: sections[1].at,
+                chop_mix: 0.82,
+            },
+            MixCue {
+                at: sections[2].at,
+                chop_mix: 0.12,
+            },
+        ],
+        Some(SoundtrackPreset::TuneToChops) => vec![
+            MixCue {
+                at: 0.0,
+                chop_mix: 0.12,
+            },
+            MixCue {
+                at: sections[2].at,
+                chop_mix: 0.88,
+            },
+        ],
+    };
+    let chop_mix = mix_cues
+        .first()
+        .map_or_else(|| bound(input.chop_mix, 1.0, 0.0, 1.0), |cue| cue.chop_mix);
     let mut hits = Vec::new();
     for cycle in 0..(duration / timeline.duration_seconds).ceil() as usize {
         for original in &timeline.hits {
@@ -235,7 +298,8 @@ pub fn arrange(mut input: ArrangeInput) -> Programme {
         bpm,
         beat,
         source_start,
-        chop_mix: bound(input.chop_mix, 1.0, 0.0, 1.0),
+        chop_mix,
+        mix_cues,
         hits,
         sections,
         pattern: input.pattern,
@@ -261,6 +325,8 @@ pub struct Soundtrack {
     pub duration: f64,
     pub source_start: f64,
     pub chop_mix: f64,
+    #[serde(default)]
+    pub mix_cues: Vec<MixCue>,
     pub hits: Vec<Hit>,
 }
 #[derive(Deserialize)]
@@ -298,6 +364,7 @@ pub fn audition(input: AuditionInput) -> Soundtrack {
         duration: hit.duration.min(1.5).max(0.01),
         source_start: 0.0,
         chop_mix: 1.0,
+        mix_cues: Vec::new(),
         hits: vec![hit],
     }
 }
@@ -335,11 +402,27 @@ pub fn render(
     let rate = f64::from(sample_rate);
     let length = (programme.duration * rate).ceil() as usize;
     let mut out = vec![0.0_f32; length * 2];
-    let wet = bound(programme.chop_mix, 1.0, 0.0, 1.0) as f32;
+    let wet_at = |seconds: f64| {
+        let mut wet = bound(programme.chop_mix, 1.0, 0.0, 1.0);
+        for cue in &programme.mix_cues {
+            if !cue.at.is_finite() || !cue.chop_mix.is_finite() || seconds < cue.at {
+                break;
+            }
+            let next = cue.chop_mix.clamp(0.0, 1.0);
+            let blend = ((seconds - cue.at) / 0.08).clamp(0.0, 1.0);
+            wet += (next - wet) * blend;
+            if blend < 1.0 {
+                break;
+            }
+            wet = next;
+        }
+        wet as f32
+    };
     let source_start =
         (bound(programme.source_start, 0.0, 0.0, frames as f64 / rate) * rate).round() as usize;
-    if wet < 1.0 {
+    if programme.chop_mix < 1.0 || programme.mix_cues.iter().any(|cue| cue.chop_mix < 1.0) {
         for frame in 0..length.min(frames.saturating_sub(source_start)) {
+            let wet = wet_at(frame as f64 / rate);
             for channel in 0..2 {
                 out[frame * 2 + channel] = f32::from(
                     samples[(source_start + frame) * channels + channel.min(channels - 1)],
@@ -371,8 +454,7 @@ pub fn render(
             .saturating_sub(first)
             .min((bound(hit.duration, 0.0, 0.0, 60.0) * rate).floor() as usize)
             .min((end.saturating_sub(from.saturating_add(1)) as f64 / speed).floor() as usize);
-        let gain =
-            (bound(hit.gain, 0.0, 0.0, 1.0) * bound(hit.velocity, 0.0, 0.0, 1.0)) as f32 * wet;
+        let gain = (bound(hit.gain, 0.0, 0.0, 1.0) * bound(hit.velocity, 0.0, 0.0, 1.0)) as f32;
         for frame in 0..count {
             let position = from as f64 + frame as f64 * speed;
             let at = position.floor() as usize;
@@ -387,8 +469,10 @@ pub fn render(
                 let seat = channel.min(channels - 1);
                 let a = f32::from(samples[at * channels + seat]);
                 let b = f32::from(samples[(at + 1) * channels + seat]);
-                out[(first + frame) * 2 + channel] +=
-                    (a + (b - a) * fraction) / 32768.0 * gain * edge;
+                out[(first + frame) * 2 + channel] += (a + (b - a) * fraction) / 32768.0
+                    * gain
+                    * wet_at((first + frame) as f64 / rate)
+                    * edge;
             }
         }
     }

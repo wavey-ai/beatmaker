@@ -644,6 +644,7 @@ pub fn reel(request: &ComposerRequest) -> crate::beatmaker::programme::Soundtrac
         duration,
         source_start: 0.0,
         chop_mix: 1.0,
+        mix_cues: Vec::new(),
         hits,
     }
 }
