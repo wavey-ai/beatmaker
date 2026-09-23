@@ -89,14 +89,39 @@ fn prepared_instrument_has_drums_plus_samples_and_consistent_auditions() {
             .unwrap(),
     );
     assert!(pattern.record.is_none());
+    assert_eq!(pattern.layers.len(), 16);
     assert_eq!(
-        pattern
-            .layers
-            .iter()
-            .map(|l| l.name.as_str())
-            .collect::<Vec<_>>(),
-        vec!["LOW", "SNAP", "TOP", "CHOP", "CHOP"]
+        pattern.layers.iter().map(|l| l.pad).collect::<Vec<_>>(),
+        (0..16).collect::<Vec<_>>()
     );
+    assert!(pattern.layers.iter().all(|layer| !layer.notes.is_empty()));
+    assert!(pattern
+        .layers
+        .iter()
+        .filter(|l| l.name == "CHOP")
+        .any(|layer| layer
+            .notes
+            .windows(2)
+            .any(|pair| pair[1].step == pair[0].step + 1)));
+    assert!(pattern
+        .layers
+        .iter()
+        .filter(|l| l.name == "CHOP")
+        .any(|layer| layer.notes.iter().any(|note| note.repeats > 1)));
+    let clock = beat_pattern::timeline(pattern.clone());
+    assert!(clock.hits.iter().any(|hit| hit.duration > 1.334));
+    for hit in &clock.hits {
+        let sum: f64 = clock
+            .hits
+            .iter()
+            .filter(|other| other.at <= hit.at && other.at + other.duration > hit.at + 1e-9)
+            .map(|h| h.gain)
+            .sum();
+        assert!(
+            sum <= 0.850001,
+            "concurrent pads retain summing headroom: {sum}"
+        );
+    }
     assert!(beat_pattern::timeline(pattern.clone())
         .turn_cycles
         .is_empty());
@@ -107,4 +132,63 @@ fn prepared_instrument_has_drums_plus_samples_and_consistent_auditions() {
         assert_eq!(audition.hits[0].offset, 0.0);
         assert!((audition.duration - p.frame_count as f64 / 12000.0).abs() < 0.001);
     }
+}
+
+#[test]
+fn pad_edit_reaches_all_sixteen_pads_and_adjacent_steps() {
+    let mut pattern = beat_pattern::generate(
+        serde_json::from_value(json!({
+            "genre":"hiphop", "bpm":120, "bars":4, "pads":[]
+        }))
+        .unwrap(),
+    );
+    for pad in 0..16 {
+        for step in [0, 1] {
+            pattern = beat_pattern::edit(
+                serde_json::from_value(json!({
+                    "pattern":pattern, "action":{"kind":"togglePadStep", "pad":pad, "step":step}
+                }))
+                .unwrap(),
+            );
+        }
+    }
+    assert_eq!(pattern.layers.len(), 16);
+    assert_eq!(beat_pattern::timeline(pattern.clone()).hits.len(), 32);
+    let original = pattern.clone();
+    pattern = beat_pattern::edit(
+        serde_json::from_value(json!({
+            "pattern":pattern, "action":{"kind":"togglePadStep", "pad":15, "step":0}
+        }))
+        .unwrap(),
+    );
+    assert_eq!(pattern.layers[15].notes.len(), 1);
+    assert_eq!(pattern.layers[15].notes[0].step, 1);
+    assert_eq!(
+        serde_json::to_value(&pattern.layers[..15]).unwrap(),
+        serde_json::to_value(&original.layers[..15]).unwrap()
+    );
+}
+
+#[test]
+fn alternating_pads_share_headroom_and_solo_preserves_levels() {
+    let mut pattern = beat_pattern::generate(
+        serde_json::from_value(json!({
+            "genre":"hiphop", "bpm":120, "bars":4, "pads":[]
+        }))
+        .unwrap(),
+    );
+    for pad in 0..16 {
+        pattern = beat_pattern::edit(
+            serde_json::from_value(json!({
+                "pattern":pattern, "action":{"kind":"togglePadStep", "pad":pad, "step":pad*4}
+            }))
+            .unwrap(),
+        );
+    }
+    let original = beat_pattern::timeline(pattern.clone());
+    assert!(original.hits.iter().all(|hit| hit.gain > 0.6));
+    pattern.layers[0].solo = true;
+    let solo = beat_pattern::timeline(pattern);
+    assert_eq!(solo.hits.len(), 1);
+    assert_eq!(solo.hits[0].gain, original.hits[0].gain);
 }

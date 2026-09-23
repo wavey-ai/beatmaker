@@ -3,7 +3,7 @@ use crate::beatmaker::rhythm::{self, RecordContext, TurnCycle};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 
-const MAX_LAYERS: usize = 8;
+const MAX_LAYERS: usize = 16;
 const STEPS_PER_BAR: usize = 16;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -214,6 +214,9 @@ pub fn generate(input: GenerateInput) -> Pattern {
         record: input.record.filter(RecordContext::valid),
     };
     let prepared = input.pads.iter().any(|pad| pad.role.is_some());
+    if prepared && pattern.record.is_none() {
+        return instrument_phrase(pattern, &input.pads);
+    }
     let mut used = Vec::new();
     for (role, name) in ["LOW", "SNAP", "TOP", "TEXTURE"].iter().enumerate() {
         let role_name = if prepared && role == 3 { "CHOP" } else { name };
@@ -302,37 +305,134 @@ pub fn generate(input: GenerateInput) -> Pattern {
             notes,
         });
     }
-    if prepared {
-        // An answering sample layer is separate from the transient instrument.
-        // It fills deliberate gaps, without replacing drum anchors.
-        let samples: Vec<_> = input
-            .pads
+
+    pattern
+}
+
+fn pad_layer(pad: &PadProfile, bpm: f64) -> Layer {
+    let role = pad.role.as_deref().unwrap_or("CHOP");
+    let seconds =
+        pad.signature.as_ref().map_or(0.125, |s| s.seconds) / finite(pad.rate, 1.0, 0.1, 8.0);
+    Layer {
+        pad: pad.index,
+        name: role.into(),
+        gain: [0.64, 0.52, 0.28, 0.8][role_index(role)],
+        gate: (seconds / (15.0 / bpm)).clamp(0.15, 8.0),
+        offset: 0.0,
+        muted: false,
+        solo: false,
+        notes: Vec::new(),
+    }
+}
+
+fn whole_sample_note(
+    layer: &Layer,
+    pad: &PadProfile,
+    bpm: f64,
+    step: usize,
+    velocity: f64,
+) -> Note {
+    let mut note = Note::new(step, velocity);
+    let seconds =
+        pad.signature.as_ref().map_or(0.125, |s| s.seconds) / finite(pad.rate, 1.0, 0.1, 8.0);
+    note.length = (seconds / (layer.gate * 15.0 / bpm)).clamp(0.2, 4.0);
+    note
+}
+
+/// Sample motifs lead the phrase. Transient pads share each rhythmic part across bars.
+fn instrument_phrase(mut pattern: Pattern, pads: &[PadProfile]) -> Pattern {
+    let variation = pattern.variation as usize;
+    for (role, name) in ["LOW", "SNAP", "TOP"].iter().enumerate() {
+        let group: Vec<_> = pads
             .iter()
-            .filter(|pad| pad.role.as_deref() == Some("CHOP") && !used.contains(&pad.index))
+            .filter(|p| p.index < 16 && p.role.as_deref() == Some(name))
             .collect();
-        if !samples.is_empty() {
-            let pad = samples[input.variation as usize % samples.len()];
-            let seconds = pad.signature.as_ref().map_or(0.3, |s| s.seconds) / pad.rate.max(0.1);
-            let gate = (seconds / (15.0 / pattern.bpm)).clamp(0.15, 8.0);
-            let notes = (0..pattern.bars)
-                .filter(|bar| bar % 2 == 1)
-                .map(|bar| {
-                    let mut note = Note::new(bar * 16 + 11, 0.65);
-                    note.length = (seconds / (gate * 15.0 / pattern.bpm)).clamp(0.2, 4.0);
-                    note
-                })
-                .collect();
-            pattern.layers.push(Layer {
-                pad: pad.index,
-                name: "CHOP".into(),
-                gain: 0.42,
-                gate,
-                offset: 0.0,
-                muted: false,
-                solo: false,
-                notes,
-            });
+        if group.is_empty() {
+            continue;
         }
+        for bar in 0..pattern.bars {
+            let pad = group[(bar + variation) % group.len()];
+            let index = pattern
+                .layers
+                .iter()
+                .position(|layer| layer.pad == pad.index)
+                .unwrap_or_else(|| {
+                    pattern.layers.push(pad_layer(pad, pattern.bpm));
+                    pattern.layers.len() - 1
+                });
+            pattern.layers[index].notes.extend(phrase_bar(
+                &pattern.genre,
+                role,
+                bar,
+                pattern.variation,
+                false,
+            ));
+        }
+    }
+    let mut samples: Vec<_> = pads
+        .iter()
+        .filter(|p| p.index < 16 && p.role.as_deref() == Some("CHOP"))
+        .collect();
+    samples.sort_by(|a, b| {
+        a.signature
+            .as_ref()
+            .map_or(0.0, |s| s.seconds)
+            .total_cmp(&b.signature.as_ref().map_or(0.0, |s| s.seconds))
+            .then(a.index.cmp(&b.index))
+    });
+    let motif_count = samples.len().min(2);
+    for bar in 0..pattern.bars {
+        if motif_count == 0 {
+            break;
+        }
+        let pad = samples[(bar + variation) % motif_count];
+        let index = pattern
+            .layers
+            .iter()
+            .position(|layer| layer.pad == pad.index)
+            .unwrap_or_else(|| {
+                pattern.layers.push(pad_layer(pad, pattern.bpm));
+                pattern.layers.len() - 1
+            });
+        let steps = if bar % 2 == 0 {
+            [0, 1, 6, 7, 10]
+        } else {
+            [2, 3, 8, 9, 14]
+        };
+        for (seat, step) in steps.into_iter().enumerate() {
+            if bar % 4 == 3 && step >= 12 {
+                continue;
+            }
+            let mut note = whole_sample_note(
+                &pattern.layers[index],
+                pad,
+                pattern.bpm,
+                bar * 16 + step,
+                [0.88, 0.58, 0.78, 0.48, 0.64][seat],
+            );
+            if seat == 2 && (bar + variation) % 2 == 1 {
+                note.repeats = 2;
+            }
+            pattern.layers[index].notes.push(note);
+        }
+    }
+    for (seat, pad) in samples.iter().skip(motif_count).enumerate() {
+        if pattern.layers.len() == MAX_LAYERS {
+            break;
+        }
+        let mut layer = pad_layer(pad, pattern.bpm);
+        layer.gain = 0.45;
+        for bar in (seat % 2..pattern.bars).step_by(2) {
+            let note = whole_sample_note(&layer, pad, pattern.bpm, bar * 16 + 11, 0.68);
+            layer.notes.push(note);
+        }
+        if !layer.notes.is_empty() {
+            pattern.layers.push(layer);
+        }
+    }
+    pattern.layers.sort_by_key(|layer| layer.pad);
+    for layer in &mut pattern.layers {
+        layer.notes.sort_by_key(|note| note.step);
     }
     pattern
 }
@@ -508,6 +608,12 @@ pub enum Action {
     SetBars {
         bars: usize,
     },
+    TogglePadStep {
+        pad: usize,
+        step: usize,
+        #[serde(default)]
+        profile: Option<PadProfile>,
+    },
     ToggleStep {
         layer: usize,
         step: usize,
@@ -556,6 +662,7 @@ pub fn edit(input: EditInput) -> Pattern {
     if matches!(
         &input.action,
         Action::ToggleStep { .. }
+            | Action::TogglePadStep { .. }
             | Action::Record { .. }
             | Action::RecordAt { .. }
             | Action::ClearLayer { .. }
@@ -630,6 +737,36 @@ pub fn edit(input: EditInput) -> Pattern {
                         step: n.step + shift,
                         ..n.clone()
                     }));
+                }
+            }
+        }
+        Action::TogglePadStep { pad, step, profile } => {
+            if pad < 16 {
+                let present = pattern
+                    .layers
+                    .iter()
+                    .any(|layer| layer.pad == pad && layer.notes.iter().any(|n| n.step == step));
+                if present {
+                    for layer in pattern.layers.iter_mut().filter(|layer| layer.pad == pad) {
+                        layer.notes.retain(|note| note.step != step);
+                    }
+                } else {
+                    let profile = profile.filter(|p| p.index == pad);
+                    if !pattern.layers.iter().any(|layer| layer.pad == pad)
+                        && pattern.layers.len() < MAX_LAYERS
+                    {
+                        let layer = profile
+                            .as_ref()
+                            .map_or_else(|| empty_layer(pad), |p| pad_layer(p, pattern.bpm));
+                        pattern.layers.push(layer);
+                    }
+                    if let Some(layer) = pattern.layers.iter_mut().find(|layer| layer.pad == pad) {
+                        let note = profile.as_ref().map_or_else(
+                            || Note::new(step, 0.85),
+                            |p| whole_sample_note(layer, p, pattern.bpm, step, 0.85),
+                        );
+                        layer.notes.push(note);
+                    }
                 }
             }
         }
@@ -761,15 +898,6 @@ pub fn timeline(pattern: Pattern) -> Timeline {
         .any(|layer| layer.solo);
     let mut hits = Vec::new();
     let mut auditions = Vec::new();
-    // Leave summing headroom for full-scale samples. Muting or soloing must
-    // not change the remaining layers' levels.
-    let gain_sum: f64 = pattern
-        .layers
-        .iter()
-        .take(MAX_LAYERS)
-        .map(|layer| finite(layer.gain, 0.8, 0.0, 1.0))
-        .sum();
-    let headroom = 0.85 / gain_sum.max(1.0);
     for (index, layer) in pattern.layers.iter().take(MAX_LAYERS).enumerate() {
         if layer.pad >= 16 {
             continue;
@@ -783,13 +911,10 @@ pub fn timeline(pattern: Pattern) -> Timeline {
             at: 0.0,
             duration: finite(layer.gate, 1.0, 0.15, 8.0) * step_seconds,
             velocity: 1.0,
-            gain: finite(layer.gain, 0.8, 0.0, 1.0) * headroom,
+            gain: finite(layer.gain, 0.8, 0.0, 1.0),
             offset: finite(layer.offset, 0.0, 0.0, 0.99),
             rate: 1.0,
         });
-        if layer.muted || (solo && !layer.solo) {
-            continue;
-        }
         let mut notes: Vec<_> = layer
             .notes
             .iter()
@@ -831,13 +956,32 @@ pub fn timeline(pattern: Pattern) -> Timeline {
                         } else {
                             1.0
                         },
-                    gain: finite(layer.gain, 0.8, 0.0, 1.0) * headroom,
+                    gain: finite(layer.gain, 0.8, 0.0, 1.0),
                     offset: finite(layer.offset, 0.0, 0.0, 0.99),
                     rate: 2.0_f64.powf(finite(note.pitch, 0.0, -12.0, 12.0) / 12.0),
                 });
             }
         }
     }
+    // Alternate pads share headroom. Muting keeps the authored balance stable.
+    let mut edges: Vec<_> = hits
+        .iter()
+        .flat_map(|hit| [(hit.at, hit.gain), (hit.at + hit.duration, -hit.gain)])
+        .collect();
+    edges.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let (mut sum, mut peak) = (0.0_f64, 1.0_f64);
+    for (_, gain) in edges {
+        sum += gain;
+        peak = peak.max(sum);
+    }
+    let headroom = 0.85 / peak;
+    for hit in hits.iter_mut().chain(auditions.iter_mut()) {
+        hit.gain *= headroom;
+    }
+    hits.retain(|hit| {
+        let layer = &pattern.layers[hit.layer];
+        !layer.muted && (!solo || layer.solo)
+    });
     hits.sort_by(|a, b| a.at.total_cmp(&b.at).then(a.layer.cmp(&b.layer)));
     Timeline {
         step_seconds,

@@ -44,7 +44,12 @@ voices plus separate CHOP fragments. Source crops and playback rates are
 independent of record RPM; geometry only locates them in the source display.
 The returned role, waveform and signature describe the actual playable crop.
 Pass those roles into `beat_pattern::generate` for an instrument with separate
-sample layers. Instrument patterns omit `record` and therefore have no turn
+sample layers. Four-bar patterns distribute transient parts across the pad bank.
+Chop motifs use adjacent strikes, stutters, and longer answering samples.
+The engine and model protocol support sixteen layers. `togglePadStep` edits
+one pad across its layers and can add an unused pad. Mixing headroom follows
+simultaneous authored hits. Solo and mute preserve those gain values.
+Instrument patterns omit `record` and therefore have no turn
 cycle shaping. Keep the original `steps` path for explicit locked grooves and
 historical programmes. The host must retain the matching kit variation when
 switching between compositions.

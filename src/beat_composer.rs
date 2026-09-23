@@ -377,7 +377,7 @@ pub fn request(input: RequestInput) -> Result<Packet, String> {
         Use the supplied kit; do not invent sounds, links, code, or pad numbers. Signatures describe audio but do not let you hear it. \
         If the optional kit-audition.wav is attached and you can listen, use auditionReel timestamps to identify pads. Otherwise compose from the descriptors and do not claim to have listened.\n\
         Keep kitId, requestId, bpm, genre and bars exactly as requested. The clock is 4/4, 16 steps per bar, zero-based steps across the whole phrase. \
-        Write a recognisable groove: stable kick anchors, a clear backbeat or half-time snare, alternating hat accents, quiet ghosts, a repeating chop motif, an answering phrase, and one restrained final-bar fill. \
+        Compose with the full pad bank. Lead with a recurring vocal or musical chop phrase, supported by transient hits and an answering sample. Use the genre for rhythmic feel. LOW, SNAP and TOP describe sounds; they are not required lanes or a limit on pad choices. Repeat the same pad on adjacent steps for double hits and stutters; return to recognizable motifs. Distribute contrasting pads across the phrase and leave gaps. \
         Leave space. Do not put a roll on every hit. A four-bar phrase should develop through call, answer, return and turnaround. Respect the requested intention and cadence.\n\
         Sample duration is independent of record revolutions. Compose varied short transient instrument hits, then leave space for complementary vocal or musical sample layers. Do not force samples into a 1.33-second loop. Only explicitly supplied target.record describes locked-groove performance. \
         Select offsets from each pad's voices (LOW, SNAP, TOP, TEXTURE). offset is a fraction of that pad, never seconds. \
@@ -388,7 +388,7 @@ pub fn request(input: RequestInput) -> Result<Packet, String> {
         When target.record is present, sourceBpm/cutRpm describes source beats per revolution. Each pad's playback revolution lasts 60/rpm seconds. \
         Use these cycles and the needle rung for hat accents and chop answers. Preserve the requested musical clock and drum anchors; one revolution is not one bar. \
         swing is 0..0.6 of a sixteenth note, applied to odd steps before nudge. \
-        Maximum eight layers, 256 authored notes, four expanded strikes per step on average; no duplicate step in a layer. \
+        Maximum sixteen layers, 256 authored notes, four expanded strikes per step on average; no duplicate step in a layer. \
         Allowed layer names: LOW, SNAP, TOP, TEXTURE, PERC, CHOP, BASS. gain is 0..1; gate 0.15..8; offset 0..0.98. \
         Omit no required fields and add no extra fields. length, nudge, repeats and pitch may be omitted for defaults 1, 0, 1, 0. \
         The player loops this phrase for the short, preserving your notes and articulation. \
@@ -493,9 +493,9 @@ pub fn import(input: ImportInput) -> Result<Pattern, String> {
     }
     if !in_range(programme.swing, 0.0, 0.6)
         || programme.layers.is_empty()
-        || programme.layers.len() > 8
+        || programme.layers.len() > 16
     {
-        return Err("Use one to eight layers and swing between zero and 0.6.".into());
+        return Err("Use one to sixteen layers and swing between zero and 0.6.".into());
     }
     let steps = programme.bars * 16;
     let (mut count, mut expanded) = (0, 0);
