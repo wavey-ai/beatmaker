@@ -24,11 +24,11 @@ bounded media results.
 
 ## How BITNEEDLE consumes it
 
-BITNEEDLE depends on this repository from `bitneedle-native-core`, re-exports
-the module paths its native and WASM adapters already use, and keeps the
-public C/JavaScript ABI in the application repository. This is the same
-boundary used for `record-player`: reusable engine decisions live here;
-platform and product integration stay with the host.
+BITNEEDLE's native core depends on this repository and re-exports the module
+paths its C adapter already uses. The browser's WASM adapter links this crate
+directly. BITNEEDLE keeps both public ABIs in the application repository.
+This is the same boundary used for `record-player`: reusable engine decisions
+live here; platform and product integration stay with the host.
 
 ## Test
 
