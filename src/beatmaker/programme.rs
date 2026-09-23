@@ -125,6 +125,17 @@ pub struct MixCue {
     pub chop_mix: f64,
 }
 
+/// A short, placed quote of the source. The TUNE arrangement is built from
+/// these instead of one continuous pass, so the tune is heard as samples with
+/// transitions rather than as linear playback.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceWindow {
+    pub at: f64,
+    pub source_start: f64,
+    pub duration: f64,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ProgrammeHit {
     #[serde(flatten)]
@@ -148,6 +159,8 @@ pub struct Programme {
     pub chop_mix: f64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mix_cues: Vec<MixCue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_windows: Vec<SourceWindow>,
     pub hits: Vec<ProgrammeHit>,
     pub sections: Vec<Section>,
     pub pattern: Pattern,
@@ -155,6 +168,52 @@ pub struct Programme {
     pub cycle_duration: f64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub turn_cycles: Vec<super::rhythm::TurnCycle>,
+}
+
+/// TUNE ONLY is sampled, never a linear pass. It quotes short, bar-aligned
+/// windows drawn from across the tune and leaves the rest of each bar to the
+/// chops, so the source never plays on for long and each quote arrives as a
+/// new sample with its own faded transition.
+fn tune_windows(
+    duration: f64,
+    beat: f64,
+    source_start: f64,
+    source_bar: f64,
+    source_offset: f64,
+    max_start: f64,
+    variation: u32,
+) -> Vec<SourceWindow> {
+    let bar = beat * 4.0;
+    let length = (beat * 2.0).min(bar);
+    let snap = |position: f64| {
+        let bars = ((position - source_offset) / source_bar).round();
+        (bars * source_bar + source_offset).clamp(0.0, max_start)
+    };
+    let candidates: Vec<f64> = [0.0, 1.0, -1.0, 2.0, -2.0]
+        .iter()
+        .map(|step| snap(source_start + step * source_bar))
+        .collect();
+    let mut windows = Vec::new();
+    let mut at = 0.0;
+    let mut index = 0u32;
+    while at < duration - beat * 0.25 {
+        // Every fourth bar keeps to the chops: a quote never runs into the
+        // next, and the tune always has space to breathe.
+        if (index.wrapping_add(variation)) % 4 != 3 {
+            let pick = (index.wrapping_mul(3).wrapping_add(variation)) as usize % candidates.len();
+            let window = length.min(duration - at);
+            if window >= beat * 0.5 {
+                windows.push(SourceWindow {
+                    at,
+                    source_start: candidates[pick],
+                    duration: window,
+                });
+            }
+        }
+        index += 1;
+        at += bar;
+    }
+    windows
 }
 
 pub fn arrange(mut input: ArrangeInput) -> Programme {
@@ -190,6 +249,18 @@ pub fn arrange(mut input: ArrangeInput) -> Programme {
                 bpm: input.analysis.bpm,
             })
         });
+    let source_windows = match input.soundtrack_preset {
+        Some(SoundtrackPreset::Tune) => tune_windows(
+            duration,
+            beat,
+            source_start,
+            source_bar,
+            source_offset,
+            max_start,
+            input.pattern.variation,
+        ),
+        _ => Vec::new(),
+    };
     // Section boundaries use whole bars where the clip length permits it.
     let mut boundaries = vec![0.0];
     for fraction in [0.2, 0.4, 0.8] {
@@ -220,7 +291,7 @@ pub fn arrange(mut input: ArrangeInput) -> Programme {
         }],
         Some(SoundtrackPreset::Tune) => vec![MixCue {
             at: 0.0,
-            chop_mix: 0.0,
+            chop_mix: 0.55,
         }],
         Some(SoundtrackPreset::Build) => vec![
             MixCue {
@@ -300,6 +371,7 @@ pub fn arrange(mut input: ArrangeInput) -> Programme {
         source_start,
         chop_mix,
         mix_cues,
+        source_windows,
         hits,
         sections,
         pattern: input.pattern,
@@ -327,6 +399,8 @@ pub struct Soundtrack {
     pub chop_mix: f64,
     #[serde(default)]
     pub mix_cues: Vec<MixCue>,
+    #[serde(default)]
+    pub source_windows: Vec<SourceWindow>,
     pub hits: Vec<Hit>,
 }
 #[derive(Deserialize)]
@@ -365,6 +439,7 @@ pub fn audition(input: AuditionInput) -> Soundtrack {
         source_start: 0.0,
         chop_mix: 1.0,
         mix_cues: Vec::new(),
+        source_windows: Vec::new(),
         hits: vec![hit],
     }
 }
@@ -394,6 +469,7 @@ pub fn render(
         || programme.duration <= 0.0
         || programme.duration > 60.0
         || programme.hits.len() > 10_000
+        || programme.source_windows.len() > 4_096
         || input.pads.len() > 16
     {
         return Err("Invalid soundtrack bounds.".into());
@@ -420,7 +496,11 @@ pub fn render(
     };
     let source_start =
         (bound(programme.source_start, 0.0, 0.0, frames as f64 / rate) * rate).round() as usize;
-    if programme.chop_mix < 1.0 || programme.mix_cues.iter().any(|cue| cue.chop_mix < 1.0) {
+    // Placed windows replace the continuous pass: when a soundtrack is
+    // sampled, the source is only heard in its quoted windows.
+    if programme.source_windows.is_empty()
+        && (programme.chop_mix < 1.0 || programme.mix_cues.iter().any(|cue| cue.chop_mix < 1.0))
+    {
         for frame in 0..length.min(frames.saturating_sub(source_start)) {
             let wet = wet_at(frame as f64 / rate);
             for channel in 0..2 {
@@ -432,6 +512,36 @@ pub fn render(
         }
     }
     let ramp = (rate * 0.004).round().max(1.0) as usize;
+    // Each quoted window fades in and out, so one sample gives way to the
+    // next instead of clicking straight from one part of the tune to another.
+    let window_ramp = (rate * 0.02).round().max(1.0) as usize;
+    for window in &programme.source_windows {
+        if !window.at.is_finite()
+            || !window.source_start.is_finite()
+            || !window.duration.is_finite()
+            || window.at < 0.0
+            || window.at >= programme.duration
+            || window.duration <= 0.0
+        {
+            continue;
+        }
+        let first = (window.at * rate).round() as usize;
+        let from =
+            (bound(window.source_start, 0.0, 0.0, frames as f64 / rate) * rate).round() as usize;
+        let count = ((window.duration * rate).floor() as usize)
+            .min(length.saturating_sub(first))
+            .min(frames.saturating_sub(from));
+        for frame in 0..count {
+            let edge = (frame as f32 / window_ramp as f32)
+                .min((count - 1 - frame) as f32 / window_ramp as f32)
+                .min(1.0);
+            for channel in 0..2 {
+                let seat = channel.min(channels - 1);
+                out[(first + frame) * 2 + channel] +=
+                    f32::from(samples[(from + frame) * channels + seat]) / 32768.0 * edge;
+            }
+        }
+    }
     for hit in &programme.hits {
         let Some(pad) = input
             .pads
@@ -499,4 +609,69 @@ pub fn render(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tune_windows_are_short_and_leave_space() {
+        let windows = tune_windows(15.0, 0.5, 8.0, 2.0, 0.0, 60.0, 0);
+        assert!(!windows.is_empty());
+        assert!(windows.iter().all(|w| w.duration <= 1.0 + 1e-9));
+        assert!(windows
+            .iter()
+            .all(|w| w.at >= 0.0 && w.at + w.duration <= 15.0 + 1e-9));
+        // Every fourth bar keeps to the chops, so a quote never runs on.
+        let quoted: Vec<i64> = windows.iter().map(|w| (w.at / 2.0).round() as i64).collect();
+        assert!(!quoted.contains(&3));
+        // The quotes move around the tune instead of tracking it linearly.
+        assert!(windows
+            .iter()
+            .any(|w| w.source_start != windows[0].source_start));
+    }
+
+    #[test]
+    fn a_placed_window_replaces_the_linear_source_pass() {
+        let sample_rate = 8000u32;
+        let frames = sample_rate as usize * 4;
+        let mut samples = vec![0i16; frames * 2];
+        for frame in 0..frames {
+            let value = ((frame as f64 * 0.25).sin() * 12000.0) as i16;
+            samples[frame * 2] = value;
+            samples[frame * 2 + 1] = value;
+        }
+        let input = RenderInput {
+            pads: Vec::new(),
+            programme: Soundtrack {
+                duration: 2.0,
+                source_start: 0.0,
+                chop_mix: 1.0,
+                mix_cues: Vec::new(),
+                source_windows: vec![SourceWindow {
+                    at: 1.0,
+                    source_start: 1.0,
+                    duration: 0.5,
+                }],
+                hits: Vec::new(),
+            },
+        };
+        let out = render(&samples, sample_rate, 2, &input).unwrap();
+        let energy_at = |seconds: f64| {
+            let from = (seconds * sample_rate as f64) as usize;
+            (0..sample_rate as usize / 20)
+                .map(|i| out[(from + i) * 2].abs())
+                .fold(0.0_f32, f32::max)
+        };
+        assert!(energy_at(1.1) > 0.05, "the quote is heard");
+        assert!(
+            energy_at(0.4) < energy_at(1.1) * 0.05,
+            "the tune does not play before its window"
+        );
+        assert!(
+            energy_at(1.9) < energy_at(1.1) * 0.05,
+            "the tune does not run on after its window"
+        );
+    }
 }
