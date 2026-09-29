@@ -53,3 +53,56 @@ Instrument patterns omit `record` and therefore have no turn
 cycle shaping. Keep the original `steps` path for explicit locked grooves and
 historical programmes. The host must retain the matching kit variation when
 switching between compositions.
+
+## Hooks and the deck's deal
+
+`source::hooks` and `source::hooks_pcm` find up to three hooks in a record.
+A hook is a two-bar passage that is loud, busy and repeated elsewhere in
+the record. Each hook has nine grid points in source frames: the eight
+beats of its two bars, then the end. The function fits the tempo (within
+2 %) and the beat phase again around each hook, so a late chorus stays on
+its own grid. The downbeat is the beat phase with the most low-band attack.
+Each grid point moves to an attack within 25 ms.
+
+`source::deal` accepts `lead`, a list of ring starts. The deal lays these
+rings first, in order, and then proposes the other rings. The deck gives
+the two bar downbeats of a hook as `lead`, so its first two pads hold the
+hook. `ProposalContext::beat_phase_frames` gives the source frame of one
+beat. With it, a ring that starts on a beat ranks above a ring of equal fit
+that starts between beats.
+
+`source::pads` with `instrument: true` accepts `hook` and `regions`. With a
+hook, the kit has eight `SLICE` pads (one beat of the hook each, with
+`slice` 0 to 7) and eight drum pads: three LOW, three SNAP and two TOP.
+With `regions` (the dealt rings, as `[start, frameCount]`), the drum pads
+come from inside those rings. The drum ranking prefers hits that are quiet
+before their attack and that decay after it.
+
+## Hook patterns and the promo arc
+
+`beat_pattern::generate` with `SLICE` pads plays the hook straight for two
+bars and a flip of it for two bars. Each slice layer has the role `CHOP` and
+a `hook` field with its beat. The model exchange omits `hook`. One main
+voice of each drum role carries the groove, and a second voice plays ghost
+notes, pickups and open hats.
+
+`programme::arrange` gives an autopilot hook pattern the promo arc:
+
+| Section | Content |
+| --- | --- |
+| HOOK | The hook under a low-pass filter; hats join halfway |
+| BUILD | A kick on each beat, a snare roll that doubles each half bar, a stuttered first slice and an opening filter |
+| DROP | The full loop from its first bar, with a kick and snare impact and the music bus ducked by each kick |
+| BREAK, BUILD, DROP | A second peak when the drop is twelve bars or longer |
+| RELEASE | Kick, snare and hook, a stutter tag, a final hit, then the hook fading under a closing filter |
+
+The build ends with a reverse riser, a half-beat gap or a tape stop. The
+pattern's `variation` selects the ending. `programme::promo_feels` ranks the
+feels that suit a record, and `SourceAnalysis::feels` carries that list.
+
+`Programme::fx` holds the mix automation that `programme::render` applies:
+the music-bus filter and duck, reverse hits, gaps, the tape stop, and
+`master`. With `master`, the renderer sets the level from the loud passages,
+applies bus compression and a soft knee, and limits every sample to
+-1 dBFS with a lookahead limiter. A 10 Hz high-pass removes DC. Every
+arranged programme has `master`; auditions and composer reels do not.

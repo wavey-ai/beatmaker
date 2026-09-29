@@ -868,6 +868,7 @@ mod tests {
         let context = ProposalContext {
             frames_per_turn: 64_000.0,
             frames_per_beat: 26_666.0,
+            beat_phase_frames: None,
         };
         let out = run(
             out.document,

@@ -84,6 +84,9 @@ pub struct PadProfile {
     pub signature: Option<crate::beat_composer::SampleSignature>,
     #[serde(default = "one")]
     pub rate: f64,
+    /// The beat this pad holds in the record's hook.
+    #[serde(default)]
+    pub slice: Option<usize>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -143,6 +146,10 @@ pub struct Layer {
     pub muted: bool,
     pub solo: bool,
     pub notes: Vec<Note>,
+    /// The hook beat this layer plays, when its pad is a slice of the hook.
+    /// The model exchange omits it; the layer's role there is CHOP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook: Option<usize>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -303,6 +310,7 @@ pub fn generate(input: GenerateInput) -> Pattern {
             muted: false,
             solo: false,
             notes,
+            hook: None,
         });
     }
 
@@ -310,7 +318,10 @@ pub fn generate(input: GenerateInput) -> Pattern {
 }
 
 fn pad_layer(pad: &PadProfile, bpm: f64) -> Layer {
-    let role = pad.role.as_deref().unwrap_or("CHOP");
+    let role = match pad.role.as_deref() {
+        Some("SLICE") | None => "CHOP",
+        Some(role) => role,
+    };
     let seconds =
         pad.signature.as_ref().map_or(0.125, |s| s.seconds) / finite(pad.rate, 1.0, 0.1, 8.0);
     Layer {
@@ -322,6 +333,7 @@ fn pad_layer(pad: &PadProfile, bpm: f64) -> Layer {
         muted: false,
         solo: false,
         notes: Vec::new(),
+        hook: pad.slice.filter(|_| pad.role.as_deref() == Some("SLICE")),
     }
 }
 
@@ -339,8 +351,148 @@ fn whole_sample_note(
     note
 }
 
+/// Hook flips for the second two bars. Each beat names the slice it plays
+/// and its strikes as (step within the beat, length in steps). Every beat
+/// is covered: a flip retriggers a slice rather than leaving a hole.
+const FLIPS: [[(usize, &[(usize, f64)]); 8]; 4] = [
+    [
+        (0, &[(0, 4.0)]),
+        (1, &[(0, 4.0)]),
+        (0, &[(0, 2.0), (2, 2.0)]),
+        (3, &[(0, 4.0)]),
+        (4, &[(0, 4.0)]),
+        (5, &[(0, 4.0)]),
+        (6, &[(0, 1.5), (2, 1.5)]),
+        (7, &[(0, 1.0), (1, 1.0), (2, 1.0), (3, 1.0)]),
+    ],
+    [
+        (4, &[(0, 4.0)]),
+        (5, &[(0, 4.0)]),
+        (6, &[(0, 4.0)]),
+        (7, &[(0, 4.0)]),
+        (0, &[(0, 4.0)]),
+        (1, &[(0, 4.0)]),
+        (2, &[(0, 2.0), (2, 2.0)]),
+        (3, &[(0, 2.0), (2, 1.0), (3, 1.0)]),
+    ],
+    [
+        (0, &[(0, 4.0)]),
+        (0, &[(0, 2.0), (2, 2.0)]),
+        (2, &[(0, 4.0)]),
+        (1, &[(0, 3.0), (3, 1.0)]),
+        (4, &[(0, 4.0)]),
+        (4, &[(0, 2.0), (2, 1.0), (3, 1.0)]),
+        (6, &[(0, 4.0)]),
+        (7, &[(0, 1.0), (1, 1.0), (2, 1.0), (3, 1.0)]),
+    ],
+    [
+        (0, &[(0, 4.0)]),
+        (1, &[(0, 4.0)]),
+        (2, &[(0, 4.0)]),
+        (3, &[(0, 4.0)]),
+        (2, &[(0, 4.0)]),
+        (1, &[(0, 4.0)]),
+        (0, &[(0, 2.0), (2, 2.0)]),
+        (7, &[(0, 2.0), (2, 1.0), (3, 1.0)]),
+    ],
+];
+
+/// A hook kit: the record's hook straight for two bars, then flipped for
+/// two, over one main kit. Fill voices take ghosts, pickups and open hats,
+/// so the groove keeps its identity from bar to bar.
+fn hook_phrase(mut pattern: Pattern, pads: &[PadProfile]) -> Pattern {
+    let variation = pattern.variation as usize;
+    let genre = pattern.genre.clone();
+    let group = |name: &str| -> Vec<&PadProfile> {
+        pads.iter()
+            .filter(|p| p.index < 16 && p.role.as_deref() == Some(name))
+            .collect()
+    };
+    let add = |pattern: &mut Pattern, pad: &PadProfile| -> usize {
+        pattern
+            .layers
+            .iter()
+            .position(|layer| layer.pad == pad.index)
+            .unwrap_or_else(|| {
+                pattern.layers.push(pad_layer(pad, pattern.bpm));
+                pattern.layers.len() - 1
+            })
+    };
+    for (role, name) in ["LOW", "SNAP", "TOP"].iter().enumerate() {
+        let voices = group(name);
+        let Some(main) = voices.first() else {
+            continue;
+        };
+        let index = add(&mut pattern, main);
+        for bar in 0..pattern.bars {
+            let notes = phrase_bar(&genre, role, bar, pattern.variation, false);
+            pattern.layers[index].notes.extend(notes);
+        }
+        let Some(fill) = voices.get(1) else {
+            continue;
+        };
+        let index = add(&mut pattern, fill);
+        pattern.layers[index].gain *= 0.85;
+        for bar in 0..pattern.bars {
+            let steps: &[(usize, f64)] = match (role, bar % 2 == 1, genre.as_str()) {
+                // A second kick answers the phrase with a pickup.
+                (0, true, _) => &[(14, 0.62)],
+                // Ghost snares fill the answer bars.
+                (1, true, "house") => &[(7, 0.3), (15, 0.26)],
+                (1, true, _) => &[(7, 0.28), (9, 0.24), (15, 0.3)],
+                (1, false, "dub" | "dubstep") => &[(14, 0.3)],
+                (1, false, _) => &[(10, 0.22)],
+                // Open hats on the offbeat for the four-on-the-floor feels.
+                (2, _, "house" | "garage") => &[(2, 0.5), (6, 0.46), (10, 0.5), (14, 0.46)],
+                (2, _, _) => &[(14, 0.44)],
+                _ => &[],
+            };
+            for &(step, velocity) in steps {
+                let mut note = Note::new(bar * 16 + step, velocity);
+                note.length = if role == 2 { 2.2 } else { 0.8 };
+                pattern.layers[index].notes.push(note);
+            }
+        }
+    }
+    let mut slices: Vec<&PadProfile> = pads
+        .iter()
+        .filter(|p| p.index < 16 && p.role.as_deref() == Some("SLICE") && p.slice.is_some())
+        .collect();
+    slices.sort_by_key(|p| p.slice);
+    let flip = &FLIPS[variation % FLIPS.len()];
+    for bar in 0..pattern.bars {
+        for beat in 0..4 {
+            let seat = (bar % 2) * 4 + beat;
+            let (slice, strikes): (usize, &[(usize, f64)]) = if bar % 4 < 2 {
+                (seat, &[(0, 4.0)])
+            } else {
+                flip[seat]
+            };
+            let Some(pad) = slices.iter().find(|p| p.slice == Some(slice)) else {
+                continue;
+            };
+            let index = add(&mut pattern, pad);
+            let gate = pattern.layers[index].gate;
+            for (strike, &(offset, steps)) in strikes.iter().enumerate() {
+                let mut note = Note::new(bar * 16 + beat * 4 + offset, if strike == 0 { 0.9 } else { 0.74 });
+                note.length = (steps / gate).clamp(0.2, 4.0);
+                pattern.layers[index].notes.push(note);
+            }
+        }
+    }
+    pattern.layers.sort_by_key(|layer| layer.pad);
+    for layer in &mut pattern.layers {
+        layer.notes.sort_by_key(|note| note.step);
+        layer.notes.dedup_by_key(|note| note.step);
+    }
+    pattern
+}
+
 /// Sample motifs lead the phrase. Transient pads share each rhythmic part across bars.
 fn instrument_phrase(mut pattern: Pattern, pads: &[PadProfile]) -> Pattern {
+    if pads.iter().any(|pad| pad.role.as_deref() == Some("SLICE")) {
+        return hook_phrase(pattern, pads);
+    }
     let variation = pattern.variation as usize;
     for (role, name) in ["LOW", "SNAP", "TOP"].iter().enumerate() {
         let group: Vec<_> = pads
@@ -855,6 +1007,7 @@ fn empty_layer(pad: usize) -> Layer {
         muted: false,
         solo: false,
         notes: Vec::new(),
+        hook: None,
     }
 }
 

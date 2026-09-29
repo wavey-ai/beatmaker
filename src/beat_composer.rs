@@ -553,6 +553,7 @@ pub fn import(input: ImportInput) -> Result<Pattern, String> {
             muted: false,
             solo: false,
             notes,
+            hook: None,
         });
     }
     if count == 0 || count > 256 || expanded > steps * 4 {
@@ -618,6 +619,7 @@ pub fn profiles(pads: &[ComposerPad]) -> Vec<PadProfile> {
             profile: pad.signature.profile.clone(),
             signature: Some(pad.signature.clone()),
             rate: pad.rate,
+            slice: None,
         })
         .collect()
 }
@@ -649,5 +651,6 @@ pub fn reel(request: &ComposerRequest) -> crate::beatmaker::programme::Soundtrac
         mix_cues: Vec::new(),
         source_windows: Vec::new(),
         hits,
+        fx: Default::default(),
     }
 }

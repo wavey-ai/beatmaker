@@ -9,6 +9,8 @@ struct Candidate {
     role: usize,
     profile: pattern::SourceProfile,
     level: f64,
+    /// How cleanly the hit stands alone: quiet before its attack, decaying after.
+    clean: f64,
 }
 
 fn level(signal: &[f32]) -> f64 {
@@ -41,24 +43,332 @@ fn noise(seed: u32, frame: usize, seat: usize) -> f64 {
     f64::from(x) / f64::from(u32::MAX)
 }
 
+/// The source's musical clock: its tempo octave and the first beat's phase.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Clock {
+    pub bpm: f64,
+    pub beat_offset: f64,
+}
+
+/// A two-bar phrase on the source's own beat grid, and where each beat
+/// really lands in the signal.
+pub(super) struct Hook {
+    /// Nine grid points in signal frames: the two bars' beats and the end.
+    pub beats: Vec<usize>,
+    /// Beat length in signal frames on the locally refitted grid.
+    pub beat: f64,
+    pub score: f64,
+}
+
+/// Number of beat slices in the hook: two bars of four.
+pub(super) const HOOK_SLICES: usize = 8;
+
+fn onset_frames(signal: &[f32], rate: f64) -> Vec<usize> {
+    crate::tempo_detect::detect_onsets(signal, rate, 4096)
+        .iter()
+        .map(|ratio| (ratio * signal.len() as f64) as usize)
+        .collect()
+}
+
+/// The hook is the passage the record comes back to: loud, busy, and
+/// matched by another passage of the same shape elsewhere in the track.
+/// Its downbeat is the beat phase that carries the most low-band attack.
+/// Up to three distinct hooks, strongest first. Each sits on its own
+/// locally refitted grid, starting on a downbeat.
+pub(super) fn find_hooks(signal: &[f32], rate: f64, clock: Clock) -> Vec<Hook> {
+    find_hooks_inner(signal, rate, clock).unwrap_or_default()
+}
+
+fn find_hooks_inner(signal: &[f32], rate: f64, clock: Clock) -> Option<Vec<Hook>> {
+    let bpm = clock.bpm;
+    if !bpm.is_finite() || !(60.0..=200.0).contains(&bpm) {
+        return None;
+    }
+    let beat = rate * 60.0 / bpm;
+    let first = (clock.beat_offset.max(0.0) * rate).rem_euclid(beat);
+    let count = ((signal.len() as f64 - first) / beat).floor() as usize;
+    if count < HOOK_SLICES + 4 {
+        return None;
+    }
+    // One band profile per beat: level, low, mid, high, and its attack.
+    let mut features = Vec::with_capacity(count);
+    let mut kick = Vec::with_capacity(count);
+    let mut attack = Vec::with_capacity(count);
+    for index in 0..count {
+        let from = (first + index as f64 * beat) as usize;
+        let end = ((from as f64 + beat) as usize).min(signal.len());
+        let chunk = &signal[from..end];
+        let profile = pattern::source_profile(chunk, rate);
+        let rms = level(chunk);
+        features.push([rms, profile.low * rms, profile.mid * rms, profile.high * rms]);
+        let head = (rate * 0.05) as usize;
+        let before = level(&signal[from.saturating_sub(head)..from]);
+        let after = level(&signal[from..(from + head).min(signal.len())]);
+        attack.push((after - before).max(0.0));
+        kick.push((after - before).max(0.0) * profile.low.max(0.05));
+    }
+    let phase = (0..4)
+        .max_by(|a, b| {
+            let sum = |p: usize| kick.iter().skip(p).step_by(4).sum::<f64>();
+            sum(*a).total_cmp(&sum(*b))
+        })
+        .unwrap_or(0);
+    let window = |start: usize| -> Vec<f64> {
+        features[start..start + HOOK_SLICES]
+            .iter()
+            .flatten()
+            .copied()
+            .collect()
+    };
+    let correlation = |a: &[f64], b: &[f64]| {
+        let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+        let (ma, mb) = (mean(a), mean(b));
+        let (mut cross, mut left, mut right) = (0.0, 0.0, 0.0);
+        for (x, y) in a.iter().zip(b) {
+            cross += (x - ma) * (y - mb);
+            left += (x - ma).powi(2);
+            right += (y - mb).powi(2);
+        }
+        cross / (left * right).sqrt().max(1e-12)
+    };
+    let starts: Vec<usize> = (phase..=count - HOOK_SLICES).step_by(4).collect();
+    let energies: Vec<f64> = starts
+        .iter()
+        .map(|&start| features[start..start + HOOK_SLICES].iter().map(|f| f[0]).sum::<f64>())
+        .collect();
+    let loudest = energies.iter().copied().fold(1e-12, f64::max);
+    let busiest = attack.iter().copied().fold(1e-12, f64::max);
+    let windows: Vec<Vec<f64>> = starts.iter().map(|&start| window(start)).collect();
+    let mut ranked: Vec<(f64, usize)> = starts
+        .iter()
+        .enumerate()
+        .map(|(seat, &start)| {
+            let repetition = windows
+                .iter()
+                .zip(&starts)
+                .filter(|(_, &other)| other.abs_diff(start) >= HOOK_SLICES)
+                .map(|(other, _)| correlation(&windows[seat], other))
+                .fold(0.0_f64, f64::max);
+            let density = attack[start..start + HOOK_SLICES].iter().sum::<f64>()
+                / (busiest * HOOK_SLICES as f64);
+            let edge = start as f64 / count as f64;
+            let position = if (0.06..0.94).contains(&edge) { 1.0 } else { 0.6 };
+            let score = (energies[seat] / loudest * 0.45
+                + repetition.max(0.0) * 0.4
+                + density.min(1.0) * 0.15)
+                * position;
+            (score, start)
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    // NEW BEAT moves among the strongest distinct hooks, never overlapping ones.
+    let mut distinct: Vec<usize> = Vec::new();
+    for (score, start) in &ranked {
+        if *score < ranked[0].0 * 0.8 || distinct.len() == 3 {
+            break;
+        }
+        if distinct.iter().all(|old| old.abs_diff(*start) >= HOOK_SLICES) {
+            distinct.push(*start);
+        }
+    }
+    let onsets = onset_frames(signal, rate);
+    let snap = (rate * 0.025) as usize;
+    let top = ranked[0].0.max(1e-9);
+    let score_of = |start: usize| ranked.iter().find(|r| r.1 == start).map_or(0.0, |r| r.0 / top);
+    let hooks = distinct
+        .iter()
+        .map(|&start| {
+            let chosen = (first + start as f64 * beat) as usize;
+            // The global clock comes from one window of the track; a small
+            // error in it drifts by the time a late chorus arrives.
+            let (beat, downbeat) = local_grid(signal, rate, chosen, beat);
+            // Each slice starts on its own grid beat, drawn to a real attack
+            // within 25 ms so it opens on its transient, not just before it.
+            let beats = (0..=HOOK_SLICES)
+                .map(|index| {
+                    let grid = (downbeat + index as f64 * beat).round() as usize;
+                    onsets
+                        .iter()
+                        .copied()
+                        .filter(|onset| onset.abs_diff(grid) <= snap)
+                        .min_by_key(|onset| onset.abs_diff(grid))
+                        .unwrap_or(grid)
+                        .min(signal.len())
+                })
+                .collect();
+            Hook { beats, beat, score: score_of(start) }
+        })
+        .filter(|hook: &Hook| hook.beats[HOOK_SLICES] < signal.len())
+        .collect();
+    Some(hooks)
+
+}
+
+/// Positive level change per 5 ms hop, optionally from the low band only.
+fn attack_envelope(signal: &[f32], rate: f64, low_band: bool) -> (Vec<f64>, usize) {
+    let hop = (rate * 0.005).round().max(1.0) as usize;
+    let alpha = if low_band { 1.0 - (-std::f64::consts::TAU * 150.0 / rate).exp() } else { 1.0 };
+    let mut state = 0.0_f64;
+    let mut previous = 0.0_f64;
+    let envelope = signal
+        .chunks(hop)
+        .map(|block| {
+            let energy = block
+                .iter()
+                .map(|value| {
+                    state += alpha * (f64::from(*value) - state);
+                    state * state
+                })
+                .sum::<f64>()
+                / block.len() as f64;
+            let level = energy.sqrt();
+            let rise = (level - previous).max(0.0);
+            previous = level;
+            rise
+        })
+        .collect();
+    (envelope, hop)
+}
+
+/// Refit tempo (within 2 %) and beat phase over sixteen beats around a
+/// passage, then take the downbeat from the phase with the most low-band
+/// attack. Returns the beat length and the downbeat at or after `around`
+/// minus half a beat, in samples.
+fn local_grid(signal: &[f32], rate: f64, around: usize, beat: f64) -> (f64, f64) {
+    let (all, hop) = attack_envelope(signal, rate, false);
+    let (low, _) = attack_envelope(signal, rate, true);
+    let from = around.saturating_sub((beat * 4.0) as usize) / hop;
+    let to = ((around as f64 + beat * 12.0) as usize / hop).min(all.len());
+    if to <= from + 16 {
+        return (beat, around as f64);
+    }
+    let sample = |envelope: &[f64], position: f64| -> f64 {
+        let index = position / hop as f64;
+        let at = index.floor() as usize;
+        if at + 1 >= envelope.len() {
+            return 0.0;
+        }
+        // A beat's attack can land a hop either side of the grid.
+        envelope[at].max(envelope[at + 1]).max(envelope[at.saturating_sub(1)])
+    };
+    let origin = (from * hop) as f64;
+    let mut best = (f64::NEG_INFINITY, beat, origin);
+    for scale in -40..=40 {
+        let length = beat * (1.0 + f64::from(scale) * 0.0005);
+        let beats = ((to - from) as f64 * hop as f64 / length).floor() as usize;
+        let phases = (length / hop as f64).ceil() as usize;
+        for phase in 0..phases {
+            let start = origin + (phase * hop) as f64;
+            let score: f64 = (0..beats).map(|index| sample(&all, start + index as f64 * length)).sum::<f64>()
+                / beats.max(1) as f64;
+            if score > best.0 {
+                best = (score, length, start);
+            }
+        }
+    }
+    let (_, length, start) = best;
+    let beats = ((to - from) as f64 * hop as f64 / length).floor() as usize;
+    let phase = (0..4)
+        .max_by(|a, b| {
+            let sum = |p: usize| {
+                (p..beats).step_by(4).map(|index| sample(&low, start + index as f64 * length)).sum::<f64>()
+            };
+            sum(*a).total_cmp(&sum(*b))
+        })
+        .unwrap_or(0);
+    let mut downbeat = start + phase as f64 * length;
+    while downbeat + length * 2.0 < around as f64 {
+        downbeat += length * 4.0;
+    }
+    (length, downbeat)
+}
+
+/// Slices hold one beat each and a short tail past it, so consecutive
+/// slices crossfade in the renderer instead of dipping at the seam.
+fn hook_pads(
+    signal: &[f32],
+    rate: f64,
+    frame_scale: f64,
+    source_frames: usize,
+    hook: &Hook,
+) -> Result<Vec<SamplePad>, String> {
+    let tail = (rate * 0.012) as usize;
+    let mut pads = Vec::new();
+    for slice in 0..HOOK_SLICES {
+        let from = hook.beats[slice];
+        let end = (hook.beats[slice + 1].max(from + (hook.beat * 0.5) as usize) + tail)
+            .min(signal.len());
+        if end <= from + (rate * 0.05) as usize {
+            return Err("The hook runs past the end of the source.".into());
+        }
+        let mut signature = composer::signature(&signal[from..end.min(from + (rate * 10.0) as usize)], rate)?;
+        let profile = signature.profile.clone();
+        for voice in &mut signature.voices {
+            voice.offset = 0.0;
+            voice.body_seconds = signature.seconds;
+            voice.profile = profile.clone();
+        }
+        let start_frame = (from as f64 * frame_scale).round() as usize;
+        let frame_count = (((end - from) as f64 * frame_scale).round() as usize)
+            .min(source_frames.saturating_sub(start_frame));
+        pads.push(SamplePad {
+            index: 0,
+            start_frame,
+            frame_count,
+            rate: 1.0,
+            profile,
+            signature,
+            waveform: crate::waveform_envelope(&signal[from..end], 40),
+            role: "SLICE".into(),
+            ring: 0.0,
+            score: 1.0,
+            rung: 0.0,
+            slice: Some(slice),
+        });
+    }
+    Ok(pads)
+}
+
 pub(super) fn build(
     signal: &[f32],
     rate: f64,
     sample_rate: u32,
     source_frames: usize,
     variation: u32,
+    hook: Option<Hook>,
+    regions: &[(usize, usize)],
 ) -> Result<Vec<SamplePad>, String> {
+    let frame_scale = f64::from(sample_rate) / rate;
+    let hook = hook
+        .map(|hook| hook_pads(signal, rate, frame_scale, source_frames, &hook))
+        .transpose()?
+        .unwrap_or_default();
+    // With a hook, eight drum seats remain: a main kit plus fill voices.
+    let seats: Vec<usize> = if hook.is_empty() {
+        (0..16).map(|seat| if seat < 12 { seat % 3 } else { 3 }).collect()
+    } else {
+        vec![0, 1, 2, 0, 1, 2, 0, 1]
+    };
     // Reuse the sampler's attack detector across the source, not the selected
     // groove windows. Bound expensive signature analysis to 96 source sites.
     let attacks = crate::tempo_detect::detect_onsets(signal, rate, 2048);
+    // Given the deck's dealt rings, the drum hits come from inside them: the
+    // promo plays the pads the deck chose, not a second search.
+    let inside = |at: usize| regions.is_empty() || regions.iter().any(|&(from, end)| at >= from && at < end);
     let mut anchors: Vec<usize> = attacks
         .iter()
         .map(|ratio| (ratio * signal.len() as f64) as usize)
+        .filter(|&at| inside(at))
         .collect();
     if anchors.len() < 8 {
         // Sustained/quiet material can have few discrete attacks. Inspect a
         // bounded spread of real regions as well; silence is rejected below.
-        anchors.extend((0..32).map(|i| i * signal.len() / 32));
+        anchors.extend((0..32).map(|i| i * signal.len() / 32).filter(|&at| inside(at)));
+        if regions.len() > 0 {
+            for &(from, end) in regions {
+                anchors.extend((0..4).map(|i| from + i * (end - from) / 4));
+            }
+        }
         anchors.sort_unstable();
         anchors.dedup();
     }
@@ -77,7 +387,12 @@ pub(super) fn build(
         for role in 0..3 {
             let voice = &signature.voices[role];
             let start = from + (voice.offset * (end - from) as f64).round() as usize;
-            let maximum = [0.11_f64, 0.085, 0.05][role].min(voice.body_seconds);
+            if !inside(start) {
+                continue;
+            }
+            // A hook kit keeps more drum body; the fill voices carry the detail.
+            let lengths = if hook.is_empty() { [0.11_f64, 0.085, 0.05] } else { [0.15, 0.13, 0.06] };
+            let maximum = lengths[role].min(voice.body_seconds);
             let mut stop = (start + (maximum * rate) as usize).min(signal.len());
             // Keep the attack and trim its decay when it falls below a useful
             // body level. Continuous material simply uses the short maximum.
@@ -92,12 +407,21 @@ pub(super) fn build(
                     break;
                 }
             }
+            let body = level(&signal[start..stop]);
+            let lead = (rate * 0.03) as usize;
+            let before = level(&signal[start.saturating_sub(lead)..start]);
+            let third = ((stop - start) / 3).max(1);
+            let head = level(&signal[start..(start + third).min(stop)]);
+            let tail = level(&signal[stop.saturating_sub(third)..stop]);
+            let clean = (1.0 - before / body.max(1e-9)).clamp(0.0, 1.0) * 0.6
+                + (1.0 - tail / head.max(1e-9)).clamp(0.0, 1.0) * 0.4;
             candidates.push(Candidate {
                 from: start,
                 end: stop,
                 role,
                 profile: voice.profile.clone(),
-                level: level(&signal[start..stop]),
+                level: body,
+                clean,
             });
         }
         // Separate sample fragments have their own attack-to-attack bounds.
@@ -119,15 +443,15 @@ pub(super) fn build(
                 role: 3,
                 profile,
                 level: level(&signal[from..stop]),
+                clean: 0.0,
             });
         }
     }
     let maximum = candidates.iter().map(|c| c.level).fold(0.0_f64, f64::max);
     let mut chosen: Vec<&Candidate> = Vec::new();
-    let mut pads = Vec::new();
-    let frame_scale = f64::from(sample_rate) / rate;
-    for seat in 0..16 {
-        let role = if seat < 12 { seat % 3 } else { 3 };
+    let mut pads = hook;
+    let slices = pads.len();
+    for (seat, &role) in seats.iter().enumerate() {
         let rank = |c: &Candidate| {
             let same_role: Vec<_> = chosen.iter().filter(|old| old.role == role).collect();
             let novelty = same_role
@@ -155,6 +479,7 @@ pub(super) fn build(
                 + novelty * 0.18
                 + spread * 0.1
                 + noise(variation, c.from, seat) * 0.12
+                + if slices > 0 { c.clean * 0.16 } else { 0.0 }
         };
         let mut options: Vec<_> = candidates
             .iter()
@@ -211,13 +536,17 @@ pub(super) fn build(
                 ring: 0.0,
                 score: rank(candidate),
                 rung: 0.0,
+                slice: None,
             });
             chosen.push(candidate);
             break;
         }
     }
-    if pads.is_empty() {
+    if pads.len() == slices {
         return Err("No audible sample material was found.".into());
+    }
+    for (index, pad) in pads.iter_mut().enumerate() {
+        pad.index = index;
     }
     Ok(pads)
 }

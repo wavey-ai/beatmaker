@@ -979,6 +979,11 @@ pub struct StepProposal {
 pub struct ProposalContext {
     pub frames_per_turn: f64,
     pub frames_per_beat: f64,
+    /// The source frame of any one beat. With it, a ring that starts on a
+    /// beat outranks one of equal fit that starts between beats, so the
+    /// loop point of the pad lands on the pulse.
+    #[serde(default)]
+    pub beat_phase_frames: Option<f64>,
 }
 
 /// A ring reads as found at and above this three-step fit.
@@ -1066,7 +1071,14 @@ pub fn propose_next_step(
             "footwork" => ring.flip * 0.6 + density * 0.4,
             _ => ring.three_step,
         };
-        ring.three_step * 0.8 + character * 0.2
+        let on_beat = context
+            .beat_phase_frames
+            .filter(|phase| phase.is_finite() && context.frames_per_beat > 1.0)
+            .map_or(0.0, |phase| {
+                let beats = (ring.start_frame as f64 - phase) / context.frames_per_beat;
+                1.0 - 2.0 * (beats - beats.round()).abs()
+            });
+        ring.three_step * 0.8 + character * 0.2 + on_beat * 0.12
     };
     let by_fit =
         |left: &&RingScore, right: &&RingScore| musical_fit(left).total_cmp(&musical_fit(right));
@@ -2704,6 +2716,7 @@ mod tests {
         let context = ProposalContext {
             frames_per_turn,
             frames_per_beat: 26_666.0,
+            beat_phase_frames: None,
         };
         let first = propose_next_step(&side, &[], &target, 0, context).unwrap();
         assert!(first.reason.starts_with("drop"), "{}", first.reason);
@@ -2761,6 +2774,7 @@ mod tests {
         let context = ProposalContext {
             frames_per_turn: 64_000.0,
             frames_per_beat: 24_000.0,
+            beat_phase_frames: None,
         };
         let mut taken = Vec::new();
         for _ in 0..16 {

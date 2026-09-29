@@ -106,6 +106,8 @@ pub struct SourceAnalysis {
     pub confidence: f64,
     pub fallback: bool,
     pub genre: String,
+    /// The feels that suit this record for an autopilot take, best first.
+    pub feels: Vec<String>,
     pub geometry: Geometry,
     pub waveform: Vec<f32>,
 }
@@ -172,6 +174,10 @@ pub fn analyse(
     let bpm = choice.bpm;
     let profile = pattern::source_profile(&signal, rate);
     let genre = programme::choose_genre(bpm, &profile).to_string();
+    let feels: Vec<String> = programme::promo_feels(bpm, tempo.bpm, &profile)
+        .into_iter()
+        .map(String::from)
+        .collect();
     let (envelope, fps) = needle_fit::onset_envelope(&signal, rate);
     let rung_fits = needle_fit::rung_fits(&envelope, fps, bpm, geometry.rpm);
     let document = transition_beatmaker(BeatmakerTransitionInput {
@@ -198,6 +204,7 @@ pub fn analyse(
             play_bpm: bpm,
             confidence: choice.confidence,
             fallback: choice.reason == "fallback",
+            feels,
             tempo: choice,
             genre,
             geometry,
@@ -306,6 +313,10 @@ pub struct DealInput {
     pub avoid: Vec<u64>,
     #[serde(default)]
     pub needles: bool,
+    /// Ring starts to lay first, in order: the hook's bar downbeats. A lead
+    /// ring takes the side's score nearest its start.
+    #[serde(default)]
+    pub lead: Vec<u64>,
 }
 #[derive(Serialize)]
 pub struct Deal {
@@ -322,9 +333,11 @@ pub fn deal(input: DealInput) -> Result<Deal, String> {
         || input.side.len() > 100_000
         || input.avoid.len() > 64
         || input.ids.len() > 16
+        || input.lead.len() > 16
     {
         return Err("Invalid Beatmaker deal.".into());
     }
+    let mut lead = input.lead.clone().into_iter();
     let context = input.context;
     let mut document = input.document;
     let mut side: Vec<_> = input
@@ -350,6 +363,39 @@ pub fn deal(input: DealInput) -> Result<Deal, String> {
         });
         if side.is_empty() {
             break;
+        }
+        // The hook's bars come first; a lead ring already laid is skipped.
+        let led = lead.by_ref().find(|&start| {
+            document.steps.iter().all(|step| {
+                (start as f64 - step.ring_start_frame as f64).abs() >= context.frames_per_turn * 0.2
+            })
+        });
+        if let Some(start) = led {
+            if let Some(nearest) = side
+                .iter()
+                .min_by_key(|score| score.start_frame.abs_diff(start))
+                .cloned()
+            {
+                let mut score = nearest;
+                score.start_frame = start;
+                document = transition_beatmaker(BeatmakerTransitionInput {
+                    document,
+                    action: BeatmakerAction::LockRing {
+                        id: id.clone(),
+                        score,
+                        rung: None,
+                        rpm: None,
+                        step_kind: None,
+                        turns: Some(1),
+                        needles: Some(input.needles),
+                    },
+                })
+                .document;
+                if let Some(step) = document.steps.iter().find(|step| step.id == id) {
+                    dealt.push(step.clone());
+                }
+                continue;
+            }
         }
         document = propose_beatmaker(BeatmakerProposeInput {
             document,
@@ -409,6 +455,82 @@ pub struct PadsInput {
     #[serde(default)]
     pub steps: Vec<BeatmakerStep>,
     pub cut_rpm: f64,
+    /// The source's tempo octave. With it, an instrument kit includes the
+    /// record's hook cut into beat slices; without it, sample fragments.
+    #[serde(default)]
+    pub bpm: Option<f64>,
+    #[serde(default)]
+    pub beat_offset: Option<f64>,
+    /// The hook the deck dealt from; without it, the strongest hook for
+    /// `variation` is found from `bpm`.
+    #[serde(default)]
+    pub hook: Option<SourceHook>,
+    /// The dealt rings, as [start, frame count] in source frames. Drum hits
+    /// are cut from inside them.
+    #[serde(default)]
+    pub regions: Vec<[u64; 2]>,
+}
+
+/// A two-bar hook on the record's own grid, in source frames.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceHook {
+    /// Nine points: the eight beats of the two bars, then the end.
+    pub beats: Vec<u64>,
+    pub beat_frames: f64,
+    pub bpm: f64,
+    /// Relative strength, 1 for the strongest hook of the record.
+    pub score: f64,
+}
+
+/// Mono samples at any rate, reduced by the same stride as the sampler's.
+fn analysis_signal(samples: &[f32], sample_rate: f64) -> (Vec<f32>, f64, usize) {
+    let stride = ((sample_rate / 12000.0) as usize).max(1);
+    let signal = samples
+        .chunks_exact(stride)
+        .map(|block| block.iter().sum::<f32>() / stride as f32)
+        .collect();
+    (signal, sample_rate / stride as f64, stride)
+}
+
+/// `hooks` from interleaved PCM, reduced as the sampler reduces it.
+pub fn hooks_pcm(samples: &[i16], sample_rate: u32, channels: usize, bpm: f64, beat_offset: f64) -> Result<Vec<SourceHook>, String> {
+    let (signal, rate) = mono(samples, sample_rate, channels)?;
+    let stride = f64::from(sample_rate) / rate;
+    Ok(super::instrument::find_hooks(&signal, rate, super::instrument::Clock { bpm, beat_offset })
+        .into_iter()
+        .map(|hook| SourceHook {
+            beats: hook.beats.iter().map(|&at| (at as f64 * stride).round() as u64).collect(),
+            beat_frames: hook.beat * stride,
+            bpm: 60.0 * rate / hook.beat,
+            score: hook.score,
+        })
+        .collect())
+}
+
+/// Up to three distinct hooks of a record, strongest first: the passages
+/// it comes back to, each starting on a downbeat of a locally refitted
+/// grid. The deck deals its first pads from one; the promo cuts its
+/// slices from the same one.
+pub fn hooks(samples: &[f32], sample_rate: f64, bpm: f64, beat_offset: f64) -> Vec<SourceHook> {
+    if !sample_rate.is_finite()
+        || !(8000.0..=192000.0).contains(&sample_rate)
+        || samples.len() > sample_rate as usize * 1200
+        || !bpm.is_finite()
+    {
+        return Vec::new();
+    }
+    let (signal, rate, stride) = analysis_signal(samples, sample_rate);
+    let clock = super::instrument::Clock { bpm, beat_offset };
+    super::instrument::find_hooks(&signal, rate, clock)
+        .into_iter()
+        .map(|hook| SourceHook {
+            beats: hook.beats.iter().map(|&at| (at * stride) as u64).collect(),
+            beat_frames: hook.beat * stride as f64,
+            bpm: 60.0 * rate / hook.beat,
+            score: hook.score,
+        })
+        .collect()
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -424,6 +546,9 @@ pub struct SamplePad {
     pub ring: f64,
     pub score: f64,
     pub rung: f64,
+    /// The beat this pad holds in the record's hook, counted from its downbeat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice: Option<usize>,
 }
 
 pub fn pads(
@@ -443,8 +568,46 @@ pub fn pads(
     let frames_per_turn = f64::from(sample_rate) * 60.0 / input.cut_rpm;
     let stride = f64::from(sample_rate) / rate;
     if input.instrument {
-        let mut pads =
-            super::instrument::build(&signal, rate, sample_rate, frames, input.variation)?;
+        let to_signal = |frame: u64| ((frame as f64 / stride).round() as usize).min(signal.len());
+        let hook = match (&input.hook, input.bpm) {
+            (Some(hook), _) if hook.beats.len() == super::instrument::HOOK_SLICES + 1 => {
+                Some(super::instrument::Hook {
+                    beats: hook.beats.iter().map(|&at| to_signal(at)).collect(),
+                    beat: hook.beat_frames / stride,
+                    score: hook.score,
+                })
+            }
+            (_, Some(bpm)) => {
+                let clock = super::instrument::Clock {
+                    bpm,
+                    beat_offset: input.beat_offset.unwrap_or(0.0),
+                };
+                let mut found = super::instrument::find_hooks(&signal, rate, clock);
+                (!found.is_empty()).then(|| {
+                    let seat = input.variation as usize % found.len();
+                    found.swap_remove(seat)
+                })
+            }
+            _ => None,
+        };
+        if input.regions.len() > 16 {
+            return Err("Invalid Beatmaker kit.".into());
+        }
+        let regions: Vec<(usize, usize)> = input
+            .regions
+            .iter()
+            .map(|&[start, count]| (to_signal(start), to_signal(start.saturating_add(count))))
+            .filter(|(from, end)| end > from)
+            .collect();
+        let mut pads = super::instrument::build(
+            &signal,
+            rate,
+            sample_rate,
+            frames,
+            input.variation,
+            hook,
+            &regions,
+        )?;
         for pad in &mut pads {
             pad.ring = pad.start_frame as f64 / frames_per_turn;
         }
@@ -494,6 +657,7 @@ pub fn pads(
                 ring: start_frame as f64 / frames_per_turn,
                 score: step.score.three_step,
                 rung: step.rung,
+                slice: None,
             })
         })
         .collect()
