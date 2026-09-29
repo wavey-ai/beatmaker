@@ -260,9 +260,11 @@ pub fn scan(envelope: &[f32], input: ScanInput) -> Result<ScanBatch, String> {
     let last = input
         .frames
         .saturating_sub(g.frames_per_turn.ceil() as usize + 1) as u64;
-    let step = (g.frames_per_turn / 4.0)
+    // The deck's own resolution: a thirty-second of a turn, so a promo deals
+    // from the same rings the deck would.
+    let step = (g.frames_per_turn / 32.0)
         .round()
-        .max((last as f64 / 1400.0).ceil()) as u64;
+        .max((last as f64 / 12000.0).ceil()) as u64;
     let from = input.from_frame.min(last);
     let end = last.min(from.saturating_add(step * 127));
     let scores = needle_fit::phase_scan(
