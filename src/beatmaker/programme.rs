@@ -552,7 +552,8 @@ fn promo_arc(pattern: &Pattern, timeline: &beat_pattern::Timeline, duration: f64
         while at < to - 1e-9 {
             let progress = (at - from) / length;
             let remaining = to - at;
-            if let Some(kick) = kick.filter(|_| remaining > beat * 0.99) {
+            let on_beat = (((at - from) / beat).round() * beat - (at - from)).abs() < 1e-6;
+            if let Some(kick) = kick.filter(|_| on_beat && remaining > beat * 0.99) {
                 strike(&mut hits, kick, at, 2.0, 0.78 + 0.18 * progress, 1);
             }
             // Quarter notes, then eighths, then sixteenths into the drop.

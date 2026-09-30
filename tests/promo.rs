@@ -175,6 +175,10 @@ fn the_promo_arc_teases_builds_drops_and_ends_on_a_button() {
         let hooked = |layer: usize| programme.pattern.layers[layer].hook.is_some();
         assert!(programme.hits.iter().filter(|h| h.note.at < programme.sections[1].at).all(|h| hooked(h.note.layer) || role(h.note.layer) == 2));
         assert!(programme.hits.iter().any(|h| (h.note.at - drop).abs() < 1e-6 && role(h.note.layer) == 0));
+        // The build's kick keeps to the beat while the snare rolls faster.
+        let build = &programme.sections[1];
+        let kicks: Vec<_> = programme.fx.kicks.iter().filter(|&&at| at >= build.at && at < build.end).collect();
+        assert!(kicks.iter().all(|&&at| (((at - build.at) / programme.beat).round() * programme.beat - (at - build.at)).abs() < 1e-6));
         // The mix is loud and never passes -1 dBFS.
         let peak = audio.iter().fold(0.0_f32, |p, v| p.max(v.abs()));
         let rms = (audio.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / audio.len() as f64).sqrt();
