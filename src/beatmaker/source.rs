@@ -1,4 +1,6 @@
 //! Source analysis and pad dealing for interactive and automated Beatmaker clients.
+use super::instrument::Signals;
+pub use super::stems::{Audio, Source};
 use super::{
     composer, pattern, programme, propose_beatmaker, transition_beatmaker, BeatmakerAction,
     BeatmakerDocument, BeatmakerProposeInput, BeatmakerStep, BeatmakerTransitionInput,
@@ -128,6 +130,13 @@ pub fn analyse(
     channels: usize,
     format: &str,
 ) -> Result<SourceRead, String> {
+    analyse_audio(&Audio::new(samples, channels, None)?, sample_rate, format)
+}
+
+/// `analyse` from the mix and, when present, its stems. The tempo is read
+/// from the drums, and the vocals give a level curve of their own.
+pub fn analyse_audio(audio: &Audio, sample_rate: u32, format: &str) -> Result<SourceRead, String> {
+    let (samples, channels) = (audio.mix, audio.channels);
     let geometry = geometry(format, f64::from(sample_rate))?;
     let (signal, rate) = mono(samples, sample_rate, channels)?;
     let frames = samples.len() / channels;
@@ -143,17 +152,37 @@ pub fn analyse(
         return Err("This track is silent. Choose a track with audible sounds to chop.".into());
     }
     let energy_fps = 20.0;
-    let energy: Vec<f64> = signal
-        .chunks((rate / energy_fps).round() as usize)
-        .map(|block| {
-            (block
-                .iter()
-                .map(|value| f64::from(*value).powi(2))
-                .sum::<f64>()
-                / block.len() as f64)
-                .sqrt()
-        })
-        .collect();
+    let curve = |signal: &[f32]| -> Vec<f64> {
+        signal
+            .chunks((rate / energy_fps).round() as usize)
+            .map(|block| {
+                (block
+                    .iter()
+                    .map(|value| f64::from(*value).powi(2))
+                    .sum::<f64>()
+                    / block.len() as f64)
+                    .sqrt()
+            })
+            .collect()
+    };
+    let energy = curve(&signal);
+    let drums = audio
+        .has_stems()
+        .then(|| audio.mono(Source::Drums, sample_rate).0);
+    let vocal_energy = if audio.has_stems() {
+        curve(&audio.mono(Source::Vocals, sample_rate).0)
+    } else {
+        Vec::new()
+    };
+    let rms = |signal: &[f32]| {
+        (signal.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / signal.len().max(1) as f64)
+            .sqrt()
+    };
+    // The drums alone carry the clearest pulse, when they are audible.
+    let beat_signal = drums
+        .as_deref()
+        .filter(|drums| rms(drums) > rms(&signal) * 0.12)
+        .unwrap_or(&signal);
     let length = duration.min(90.0);
     let start = programme::highlight(&programme::HighlightInput {
         energy: energy.clone(),
@@ -165,7 +194,7 @@ pub fn analyse(
     });
     let from = (start * rate).floor() as usize;
     let end = (((start + length) * rate).floor() as usize).min(signal.len());
-    let tempo = crate::detect_tempo(&signal[from..end], rate, 60.0, 200.0);
+    let tempo = crate::detect_tempo(&beat_signal[from..end], rate, 60.0, 200.0);
     let choice = composer::tempo_choice(composer::TempoInput {
         bpm: tempo.bpm,
         confidence: tempo.confidence,
@@ -200,6 +229,8 @@ pub fn analyse(
                 energy_fps,
                 energy,
                 profile,
+                vocal_energy,
+                stems: audio.has_stems(),
             },
             play_bpm: bpm,
             confidence: choice.confidence,
@@ -483,6 +514,17 @@ pub struct SourceHook {
     pub bpm: f64,
     /// Relative strength, 1 for the strongest hook of the record.
     pub score: f64,
+    /// Each slice's vocal level against the mix's, 0 to 1. Empty without stems.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vocals: Vec<f64>,
+    /// The sample rate of `beats` and `beat_frames`. Zero in hooks from
+    /// older hosts.
+    #[serde(default)]
+    pub rate: f64,
+    /// Where the voice starts in each slice, as a fraction of the slice.
+    /// Empty without stems.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub voice_onsets: Vec<f64>,
 }
 
 /// Mono samples at any rate, reduced by the same stride as the sampler's.
@@ -496,18 +538,60 @@ fn analysis_signal(samples: &[f32], sample_rate: f64) -> (Vec<f32>, f64, usize) 
 }
 
 /// `hooks` from interleaved PCM, reduced as the sampler reduces it.
-pub fn hooks_pcm(samples: &[i16], sample_rate: u32, channels: usize, bpm: f64, beat_offset: f64) -> Result<Vec<SourceHook>, String> {
-    let (signal, rate) = mono(samples, sample_rate, channels)?;
+pub fn hooks_pcm(
+    samples: &[i16],
+    sample_rate: u32,
+    channels: usize,
+    bpm: f64,
+    beat_offset: f64,
+) -> Result<Vec<SourceHook>, String> {
+    hooks_audio(
+        &Audio::new(samples, channels, None)?,
+        sample_rate,
+        bpm,
+        beat_offset,
+    )
+}
+
+/// `hooks` from the mix and, when present, its stems. The drums set the grid
+/// and the vocals make a passage a hook.
+pub fn hooks_audio(
+    audio: &Audio,
+    sample_rate: u32,
+    bpm: f64,
+    beat_offset: f64,
+) -> Result<Vec<SourceHook>, String> {
+    let (signal, rate) = mono(audio.mix, sample_rate, audio.channels)?;
+    let stems = audio.has_stems().then(|| {
+        (
+            audio.mono(Source::Drums, sample_rate).0,
+            audio.mono(Source::Vocals, sample_rate).0,
+        )
+    });
+    let signals = Signals {
+        mix: &signal,
+        drums: stems.as_ref().map(|(drums, _)| drums.as_slice()),
+        vocals: stems.as_ref().map(|(_, vocals)| vocals.as_slice()),
+    };
     let stride = f64::from(sample_rate) / rate;
-    Ok(super::instrument::find_hooks(&signal, rate, super::instrument::Clock { bpm, beat_offset })
-        .into_iter()
-        .map(|hook| SourceHook {
-            beats: hook.beats.iter().map(|&at| (at as f64 * stride).round() as u64).collect(),
-            beat_frames: hook.beat * stride,
-            bpm: 60.0 * rate / hook.beat,
-            score: hook.score,
-        })
-        .collect())
+    Ok(
+        super::instrument::find_hooks(signals, rate, super::instrument::Clock { bpm, beat_offset })
+            .into_iter()
+            .map(|hook| SourceHook {
+                beats: hook
+                    .beats
+                    .iter()
+                    .map(|&at| (at as f64 * stride).round() as u64)
+                    .collect(),
+                beat_frames: hook.beat * stride,
+                bpm: 60.0 * rate / hook.beat,
+                score: hook.score,
+                vocals: hook.vocals,
+                rate: f64::from(sample_rate),
+                voice_onsets: hook.voice_onsets,
+            })
+            .collect(),
+    )
 }
 
 /// Up to three distinct hooks of a record, strongest first: the passages
@@ -524,13 +608,16 @@ pub fn hooks(samples: &[f32], sample_rate: f64, bpm: f64, beat_offset: f64) -> V
     }
     let (signal, rate, stride) = analysis_signal(samples, sample_rate);
     let clock = super::instrument::Clock { bpm, beat_offset };
-    super::instrument::find_hooks(&signal, rate, clock)
+    super::instrument::find_hooks(Signals::mix(&signal), rate, clock)
         .into_iter()
         .map(|hook| SourceHook {
             beats: hook.beats.iter().map(|&at| (at * stride) as u64).collect(),
             beat_frames: hook.beat * stride as f64,
             bpm: 60.0 * rate / hook.beat,
             score: hook.score,
+            vocals: hook.vocals,
+            rate: sample_rate,
+            voice_onsets: hook.voice_onsets,
         })
         .collect()
 }
@@ -551,6 +638,13 @@ pub struct SamplePad {
     /// The beat this pad holds in the record's hook, counted from its downbeat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slice: Option<usize>,
+    /// What the pad plays: the mix, or a stem when the host has stems.
+    #[serde(default, skip_serializing_if = "is_mix")]
+    pub source: Source,
+}
+
+fn is_mix(source: &Source) -> bool {
+    *source == Source::Mix
 }
 
 pub fn pads(
@@ -559,6 +653,17 @@ pub fn pads(
     channels: usize,
     input: PadsInput,
 ) -> Result<Vec<SamplePad>, String> {
+    pads_audio(&Audio::new(samples, channels, None)?, sample_rate, input)
+}
+
+/// `pads` from the mix and, when present, its stems. An instrument kit then
+/// cuts its drums from the drums stem.
+pub fn pads_audio(
+    audio: &Audio,
+    sample_rate: u32,
+    input: PadsInput,
+) -> Result<Vec<SamplePad>, String> {
+    let (samples, channels) = (audio.mix, audio.channels);
     if input.steps.len() > 16
         || !input.cut_rpm.is_finite()
         || !(16.0..=90.0).contains(&input.cut_rpm)
@@ -577,6 +682,8 @@ pub fn pads(
                     beats: hook.beats.iter().map(|&at| to_signal(at)).collect(),
                     beat: hook.beat_frames / stride,
                     score: hook.score,
+                    vocals: hook.vocals.clone(),
+                    voice_onsets: hook.voice_onsets.clone(),
                 })
             }
             (_, Some(bpm)) => {
@@ -584,7 +691,7 @@ pub fn pads(
                     bpm,
                     beat_offset: input.beat_offset.unwrap_or(0.0),
                 };
-                let mut found = super::instrument::find_hooks(&signal, rate, clock);
+                let mut found = super::instrument::find_hooks(Signals::mix(&signal), rate, clock);
                 (!found.is_empty()).then(|| {
                     let seat = input.variation as usize % found.len();
                     found.swap_remove(seat)
@@ -601,8 +708,15 @@ pub fn pads(
             .map(|&[start, count]| (to_signal(start), to_signal(start.saturating_add(count))))
             .filter(|(from, end)| end > from)
             .collect();
+        let drums = audio
+            .has_stems()
+            .then(|| audio.mono(Source::Drums, sample_rate).0);
         let mut pads = super::instrument::build(
-            &signal,
+            Signals {
+                mix: &signal,
+                drums: drums.as_deref(),
+                vocals: None,
+            },
             rate,
             sample_rate,
             frames,
@@ -660,6 +774,7 @@ pub fn pads(
                 score: step.score.three_step,
                 rung: step.rung,
                 slice: None,
+                source: Source::Mix,
             })
         })
         .collect()

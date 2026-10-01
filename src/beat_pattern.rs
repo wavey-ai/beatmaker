@@ -474,7 +474,10 @@ fn hook_phrase(mut pattern: Pattern, pads: &[PadProfile]) -> Pattern {
             let index = add(&mut pattern, pad);
             let gate = pattern.layers[index].gate;
             for (strike, &(offset, steps)) in strikes.iter().enumerate() {
-                let mut note = Note::new(bar * 16 + beat * 4 + offset, if strike == 0 { 0.9 } else { 0.74 });
+                let mut note = Note::new(
+                    bar * 16 + beat * 4 + offset,
+                    if strike == 0 { 0.9 } else { 0.74 },
+                );
                 note.length = (steps / gate).clamp(0.2, 4.0);
                 pattern.layers[index].notes.push(note);
             }
@@ -1024,6 +1027,16 @@ pub struct Hit {
     pub offset: f64,
     #[serde(default = "one")]
     pub rate: f64,
+    /// Plays the pad's region from this source instead of the pad's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<crate::beatmaker::stems::Source>,
+    /// Level sent to the reverb, 0 to 1.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub send: f64,
+}
+
+fn is_zero(value: &f64) -> bool {
+    *value == 0.0
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1067,6 +1080,8 @@ pub fn timeline(pattern: Pattern) -> Timeline {
             gain: finite(layer.gain, 0.8, 0.0, 1.0),
             offset: finite(layer.offset, 0.0, 0.0, 0.99),
             rate: 1.0,
+            source: None,
+            send: 0.0,
         });
         let mut notes: Vec<_> = layer
             .notes
@@ -1112,6 +1127,8 @@ pub fn timeline(pattern: Pattern) -> Timeline {
                     gain: finite(layer.gain, 0.8, 0.0, 1.0),
                     offset: finite(layer.offset, 0.0, 0.0, 0.99),
                     rate: 2.0_f64.powf(finite(note.pitch, 0.0, -12.0, 12.0) / 12.0),
+                    source: None,
+                    send: 0.0,
                 });
             }
         }

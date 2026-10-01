@@ -1,6 +1,6 @@
 //! Turn-independent instrument voices. Ring scans locate music; they do not
 //! set the duration, playback speed or clock of a composed sample instrument.
-use super::{composer, pattern, source::SamplePad};
+use super::{composer, pattern, source::SamplePad, stems::Source};
 
 #[derive(Clone)]
 struct Candidate {
@@ -11,6 +11,8 @@ struct Candidate {
     level: f64,
     /// How cleanly the hit stands alone: quiet before its attack, decaying after.
     clean: f64,
+    /// Cut from the drums stem rather than the mix.
+    stem: bool,
 }
 
 fn level(signal: &[f32]) -> f64 {
@@ -58,7 +60,63 @@ pub(super) struct Hook {
     /// Beat length in signal frames on the locally refitted grid.
     pub beat: f64,
     pub score: f64,
+    /// Each slice's vocal level against the mix's, 0 to 1. Empty without stems.
+    pub vocals: Vec<f64>,
+    /// Where the voice starts in each slice, as a fraction of the slice.
+    /// Empty without stems.
+    pub voice_onsets: Vec<f64>,
 }
+
+/// Where a vocal first rises past a third of its loudest 5 ms in a span, as
+/// a fraction of the span.
+fn voice_onset(vocals: &[f32], rate: f64) -> f64 {
+    let hop = ((rate * 0.005) as usize).max(1);
+    let levels: Vec<f64> = vocals.chunks(hop).map(level).collect();
+    let loudest = levels.iter().copied().fold(0.0_f64, f64::max);
+    if loudest <= 1e-6 {
+        return 0.0;
+    }
+    let first = levels
+        .iter()
+        .position(|value| *value >= loudest / 3.0)
+        .unwrap_or(0);
+    (first * hop) as f64 / vocals.len().max(1) as f64
+}
+
+/// The analysis signals of a record, reduced to one rate: the mix, and the
+/// drums and vocals stems when the host has them.
+#[derive(Clone, Copy)]
+pub(super) struct Signals<'a> {
+    pub mix: &'a [f32],
+    pub drums: Option<&'a [f32]>,
+    pub vocals: Option<&'a [f32]>,
+}
+
+impl<'a> Signals<'a> {
+    pub fn mix(mix: &'a [f32]) -> Self {
+        Self {
+            mix,
+            drums: None,
+            vocals: None,
+        }
+    }
+
+    /// The signal that carries the beat: the drums stem when it is audible.
+    fn grid(&self) -> &'a [f32] {
+        self.drums
+            .filter(|drums| drums.len() == self.mix.len() && level(drums) > level(self.mix) * 0.12)
+            .unwrap_or(self.mix)
+    }
+
+    fn vocals(&self) -> Option<&'a [f32]> {
+        self.vocals.filter(|vocals| {
+            vocals.len() == self.mix.len() && level(vocals) > level(self.mix) * 0.05
+        })
+    }
+}
+
+/// Hooks found, at most.
+pub(super) const MAXIMUM_HOOKS: usize = 6;
 
 /// Number of beat slices in the hook: two bars of four.
 pub(super) const HOOK_SLICES: usize = 8;
@@ -75,11 +133,16 @@ fn onset_frames(signal: &[f32], rate: f64) -> Vec<usize> {
 /// Its downbeat is the beat phase that carries the most low-band attack.
 /// Up to three distinct hooks, strongest first. Each sits on its own
 /// locally refitted grid, starting on a downbeat.
-pub(super) fn find_hooks(signal: &[f32], rate: f64, clock: Clock) -> Vec<Hook> {
-    find_hooks_inner(signal, rate, clock).unwrap_or_default()
+pub(super) fn find_hooks(signals: Signals, rate: f64, clock: Clock) -> Vec<Hook> {
+    find_hooks_inner(signals, rate, clock).unwrap_or_default()
 }
 
-fn find_hooks_inner(signal: &[f32], rate: f64, clock: Clock) -> Option<Vec<Hook>> {
+fn find_hooks_inner(signals: Signals, rate: f64, clock: Clock) -> Option<Vec<Hook>> {
+    let signal = signals.mix;
+    // The beat and its attacks come from the drums when the host has them;
+    // a sung phrase is what makes a passage the record's hook.
+    let grid = signals.grid();
+    let vocals = signals.vocals();
     let bpm = clock.bpm;
     if !bpm.is_finite() || !(60.0..=200.0).contains(&bpm) {
         return None;
@@ -94,18 +157,32 @@ fn find_hooks_inner(signal: &[f32], rate: f64, clock: Clock) -> Option<Vec<Hook>
     let mut features = Vec::with_capacity(count);
     let mut kick = Vec::with_capacity(count);
     let mut attack = Vec::with_capacity(count);
+    let mut sung = Vec::with_capacity(count);
     for index in 0..count {
         let from = (first + index as f64 * beat) as usize;
         let end = ((from as f64 + beat) as usize).min(signal.len());
         let chunk = &signal[from..end];
         let profile = pattern::source_profile(chunk, rate);
         let rms = level(chunk);
-        features.push([rms, profile.low * rms, profile.mid * rms, profile.high * rms]);
+        let voice = vocals.map_or(0.0, |vocals| level(&vocals[from..end]));
+        features.push([
+            rms,
+            profile.low * rms,
+            profile.mid * rms,
+            profile.high * rms,
+            voice * 1.5,
+        ]);
+        sung.push((voice / rms.max(1e-9)).min(1.0));
         let head = (rate * 0.05) as usize;
-        let before = level(&signal[from.saturating_sub(head)..from]);
-        let after = level(&signal[from..(from + head).min(signal.len())]);
+        let before = level(&grid[from.saturating_sub(head)..from]);
+        let after = level(&grid[from..(from + head).min(grid.len())]);
+        let low = if std::ptr::eq(grid, signal) {
+            profile.low
+        } else {
+            pattern::source_profile(&grid[from..end], rate).low
+        };
         attack.push((after - before).max(0.0));
-        kick.push((after - before).max(0.0) * profile.low.max(0.05));
+        kick.push((after - before).max(0.0) * low.max(0.05));
     }
     let phase = (0..4)
         .max_by(|a, b| {
@@ -134,7 +211,12 @@ fn find_hooks_inner(signal: &[f32], rate: f64, clock: Clock) -> Option<Vec<Hook>
     let starts: Vec<usize> = (phase..=count - HOOK_SLICES).step_by(4).collect();
     let energies: Vec<f64> = starts
         .iter()
-        .map(|&start| features[start..start + HOOK_SLICES].iter().map(|f| f[0]).sum::<f64>())
+        .map(|&start| {
+            features[start..start + HOOK_SLICES]
+                .iter()
+                .map(|f| f[0])
+                .sum::<f64>()
+        })
         .collect();
     let loudest = energies.iter().copied().fold(1e-12, f64::max);
     let busiest = attack.iter().copied().fold(1e-12, f64::max);
@@ -152,11 +234,24 @@ fn find_hooks_inner(signal: &[f32], rate: f64, clock: Clock) -> Option<Vec<Hook>
             let density = attack[start..start + HOOK_SLICES].iter().sum::<f64>()
                 / (busiest * HOOK_SLICES as f64);
             let edge = start as f64 / count as f64;
-            let position = if (0.06..0.94).contains(&edge) { 1.0 } else { 0.6 };
-            let score = (energies[seat] / loudest * 0.45
-                + repetition.max(0.0) * 0.4
-                + density.min(1.0) * 0.15)
-                * position;
+            let position = if (0.06..0.94).contains(&edge) {
+                1.0
+            } else {
+                0.6
+            };
+            let score = if vocals.is_some() {
+                // A hook is sung: a passage with the voice in it, repeated.
+                let voice =
+                    sung[start..start + HOOK_SLICES].iter().sum::<f64>() / HOOK_SLICES as f64;
+                energies[seat] / loudest * 0.3
+                    + repetition.max(0.0) * 0.35
+                    + density.min(1.0) * 0.1
+                    + voice.min(1.0) * 0.25
+            } else {
+                energies[seat] / loudest * 0.45
+                    + repetition.max(0.0) * 0.4
+                    + density.min(1.0) * 0.15
+            } * position;
             (score, start)
         })
         .collect();
@@ -164,24 +259,32 @@ fn find_hooks_inner(signal: &[f32], rate: f64, clock: Clock) -> Option<Vec<Hook>
     // NEW BEAT moves among the strongest distinct hooks, never overlapping ones.
     let mut distinct: Vec<usize> = Vec::new();
     for (score, start) in &ranked {
-        if *score < ranked[0].0 * 0.8 || distinct.len() == 3 {
+        if *score < ranked[0].0 * 0.6 || distinct.len() == MAXIMUM_HOOKS {
             break;
         }
-        if distinct.iter().all(|old| old.abs_diff(*start) >= HOOK_SLICES) {
+        if distinct
+            .iter()
+            .all(|old| old.abs_diff(*start) >= HOOK_SLICES)
+        {
             distinct.push(*start);
         }
     }
-    let onsets = onset_frames(signal, rate);
+    let onsets = onset_frames(grid, rate);
     let snap = (rate * 0.025) as usize;
     let top = ranked[0].0.max(1e-9);
-    let score_of = |start: usize| ranked.iter().find(|r| r.1 == start).map_or(0.0, |r| r.0 / top);
+    let score_of = |start: usize| {
+        ranked
+            .iter()
+            .find(|r| r.1 == start)
+            .map_or(0.0, |r| r.0 / top)
+    };
     let hooks = distinct
         .iter()
         .map(|&start| {
             let chosen = (first + start as f64 * beat) as usize;
             // The global clock comes from one window of the track; a small
             // error in it drifts by the time a late chorus arrives.
-            let (beat, downbeat) = local_grid(signal, rate, chosen, beat);
+            let (beat, downbeat) = local_grid(grid, rate, chosen, beat);
             // Each slice starts on its own grid beat, drawn to a real attack
             // within 25 ms so it opens on its transient, not just before it.
             let beats = (0..=HOOK_SLICES)
@@ -195,19 +298,46 @@ fn find_hooks_inner(signal: &[f32], rate: f64, clock: Clock) -> Option<Vec<Hook>
                         .unwrap_or(grid)
                         .min(signal.len())
                 })
-                .collect();
-            Hook { beats, beat, score: score_of(start) }
+                .collect::<Vec<usize>>();
+            let vocals = vocals.map_or_else(Vec::new, |vocals| {
+                beats
+                    .windows(2)
+                    .map(|pair| {
+                        let (from, end) = (pair[0].min(signal.len()), pair[1].min(signal.len()));
+                        (level(&vocals[from..end]) / level(&signal[from..end]).max(1e-9)).min(1.0)
+                    })
+                    .collect()
+            });
+            let voice_onsets = signals.vocals().map_or_else(Vec::new, |voice| {
+                beats
+                    .windows(2)
+                    .map(|pair| {
+                        let (from, end) = (pair[0].min(voice.len()), pair[1].min(voice.len()));
+                        voice_onset(&voice[from..end], rate)
+                    })
+                    .collect()
+            });
+            Hook {
+                beats,
+                beat,
+                score: score_of(start),
+                vocals,
+                voice_onsets,
+            }
         })
         .filter(|hook: &Hook| hook.beats[HOOK_SLICES] < signal.len())
         .collect();
     Some(hooks)
-
 }
 
 /// Positive level change per 5 ms hop, optionally from the low band only.
 fn attack_envelope(signal: &[f32], rate: f64, low_band: bool) -> (Vec<f64>, usize) {
     let hop = (rate * 0.005).round().max(1.0) as usize;
-    let alpha = if low_band { 1.0 - (-std::f64::consts::TAU * 150.0 / rate).exp() } else { 1.0 };
+    let alpha = if low_band {
+        1.0 - (-std::f64::consts::TAU * 150.0 / rate).exp()
+    } else {
+        1.0
+    };
     let mut state = 0.0_f64;
     let mut previous = 0.0_f64;
     let envelope = signal
@@ -249,7 +379,9 @@ fn local_grid(signal: &[f32], rate: f64, around: usize, beat: f64) -> (f64, f64)
             return 0.0;
         }
         // A beat's attack can land a hop either side of the grid.
-        envelope[at].max(envelope[at + 1]).max(envelope[at.saturating_sub(1)])
+        envelope[at]
+            .max(envelope[at + 1])
+            .max(envelope[at.saturating_sub(1)])
     };
     let origin = (from * hop) as f64;
     let mut best = (f64::NEG_INFINITY, beat, origin);
@@ -259,7 +391,9 @@ fn local_grid(signal: &[f32], rate: f64, around: usize, beat: f64) -> (f64, f64)
         let phases = (length / hop as f64).ceil() as usize;
         for phase in 0..phases {
             let start = origin + (phase * hop) as f64;
-            let score: f64 = (0..beats).map(|index| sample(&all, start + index as f64 * length)).sum::<f64>()
+            let score: f64 = (0..beats)
+                .map(|index| sample(&all, start + index as f64 * length))
+                .sum::<f64>()
                 / beats.max(1) as f64;
             if score > best.0 {
                 best = (score, length, start);
@@ -271,7 +405,10 @@ fn local_grid(signal: &[f32], rate: f64, around: usize, beat: f64) -> (f64, f64)
     let phase = (0..4)
         .max_by(|a, b| {
             let sum = |p: usize| {
-                (p..beats).step_by(4).map(|index| sample(&low, start + index as f64 * length)).sum::<f64>()
+                (p..beats)
+                    .step_by(4)
+                    .map(|index| sample(&low, start + index as f64 * length))
+                    .sum::<f64>()
             };
             sum(*a).total_cmp(&sum(*b))
         })
@@ -296,12 +433,13 @@ fn hook_pads(
     let mut pads = Vec::new();
     for slice in 0..HOOK_SLICES {
         let from = hook.beats[slice];
-        let end = (hook.beats[slice + 1].max(from + (hook.beat * 0.5) as usize) + tail)
-            .min(signal.len());
+        let end =
+            (hook.beats[slice + 1].max(from + (hook.beat * 0.5) as usize) + tail).min(signal.len());
         if end <= from + (rate * 0.05) as usize {
             return Err("The hook runs past the end of the source.".into());
         }
-        let mut signature = composer::signature(&signal[from..end.min(from + (rate * 10.0) as usize)], rate)?;
+        let mut signature =
+            composer::signature(&signal[from..end.min(from + (rate * 10.0) as usize)], rate)?;
         let profile = signature.profile.clone();
         for voice in &mut signature.voices {
             voice.offset = 0.0;
@@ -324,13 +462,14 @@ fn hook_pads(
             score: 1.0,
             rung: 0.0,
             slice: Some(slice),
+            source: Source::Mix,
         });
     }
     Ok(pads)
 }
 
 pub(super) fn build(
-    signal: &[f32],
+    signals: Signals,
     rate: f64,
     sample_rate: u32,
     source_frames: usize,
@@ -339,22 +478,32 @@ pub(super) fn build(
     regions: &[(usize, usize)],
 ) -> Result<Vec<SamplePad>, String> {
     let frame_scale = f64::from(sample_rate) / rate;
+    let signal = signals.mix;
     let hook = hook
         .map(|hook| hook_pads(signal, rate, frame_scale, source_frames, &hook))
         .transpose()?
         .unwrap_or_default();
+    // With stems, the drum hits come from the drums alone: a kick without the
+    // bass under it, a snare without the vocal over it.
+    let drums = signals
+        .drums
+        .filter(|drums| drums.len() == signal.len() && level(drums) > level(signal) * 0.12);
+    let hits = drums.unwrap_or(signal);
     // With a hook, eight drum seats remain: a main kit plus fill voices.
     let seats: Vec<usize> = if hook.is_empty() {
-        (0..16).map(|seat| if seat < 12 { seat % 3 } else { 3 }).collect()
+        (0..16)
+            .map(|seat| if seat < 12 { seat % 3 } else { 3 })
+            .collect()
     } else {
         vec![0, 1, 2, 0, 1, 2, 0, 1]
     };
     // Reuse the sampler's attack detector across the source, not the selected
     // groove windows. Bound expensive signature analysis to 96 source sites.
-    let attacks = crate::tempo_detect::detect_onsets(signal, rate, 2048);
+    let attacks = crate::tempo_detect::detect_onsets(hits, rate, 2048);
     // Given the deck's dealt rings, the drum hits come from inside them: the
     // promo plays the pads the deck chose, not a second search.
-    let inside = |at: usize| regions.is_empty() || regions.iter().any(|&(from, end)| at >= from && at < end);
+    let inside =
+        |at: usize| regions.is_empty() || regions.iter().any(|&(from, end)| at >= from && at < end);
     let mut anchors: Vec<usize> = attacks
         .iter()
         .map(|ratio| (ratio * signal.len() as f64) as usize)
@@ -363,7 +512,11 @@ pub(super) fn build(
     if anchors.len() < 8 {
         // Sustained/quiet material can have few discrete attacks. Inspect a
         // bounded spread of real regions as well; silence is rejected below.
-        anchors.extend((0..32).map(|i| i * signal.len() / 32).filter(|&at| inside(at)));
+        anchors.extend(
+            (0..32)
+                .map(|i| i * signal.len() / 32)
+                .filter(|&at| inside(at)),
+        );
         if regions.len() > 0 {
             for &(from, end) in regions {
                 anchors.extend((0..4).map(|i| from + i * (end - from) / 4));
@@ -380,18 +533,20 @@ pub(super) fn build(
         if end - from < (rate * 0.025) as usize {
             continue;
         }
-        let signature = composer::signature(&signal[from..end], rate)?;
-        if signature.peak < 0.008 || signature.rms < 0.001 {
-            continue;
-        }
-        for role in 0..3 {
+        let signature = composer::signature(&hits[from..end], rate)?;
+        for role in (0..3).filter(|_| signature.peak >= 0.008 && signature.rms >= 0.001) {
+            let signal = hits;
             let voice = &signature.voices[role];
             let start = from + (voice.offset * (end - from) as f64).round() as usize;
             if !inside(start) {
                 continue;
             }
             // A hook kit keeps more drum body; the fill voices carry the detail.
-            let lengths = if hook.is_empty() { [0.11_f64, 0.085, 0.05] } else { [0.15, 0.13, 0.06] };
+            let lengths = if hook.is_empty() {
+                [0.11_f64, 0.085, 0.05]
+            } else {
+                [0.15, 0.13, 0.06]
+            };
             let maximum = lengths[role].min(voice.body_seconds);
             let mut stop = (start + (maximum * rate) as usize).min(signal.len());
             // Keep the attack and trim its decay when it falls below a useful
@@ -422,6 +577,7 @@ pub(super) fn build(
                 profile: voice.profile.clone(),
                 level: body,
                 clean,
+                stem: drums.is_some(),
             });
         }
         // Separate sample fragments have their own attack-to-attack bounds.
@@ -444,6 +600,7 @@ pub(super) fn build(
                 profile,
                 level: level(&signal[from..stop]),
                 clean: 0.0,
+                stem: false,
             });
         }
     }
@@ -500,7 +657,8 @@ pub(super) fn build(
         }
         options[..top].rotate_left(variation as usize % top);
         for candidate in options {
-            let mut signature = composer::signature(&signal[candidate.from..candidate.end], rate)?;
+            let audio = if candidate.stem { hits } else { signal };
+            let mut signature = composer::signature(&audio[candidate.from..candidate.end], rate)?;
             if pads
                 .iter()
                 .any(|p: &SamplePad| p.signature.fingerprint == signature.fingerprint)
@@ -530,13 +688,18 @@ pub(super) fn build(
                 rate: 1.0,
                 profile,
                 signature,
-                waveform: crate::waveform_envelope(&signal[candidate.from..candidate.end], 40),
+                waveform: crate::waveform_envelope(&audio[candidate.from..candidate.end], 40),
                 role: ["LOW", "SNAP", "TOP", "CHOP"][role].into(),
                 // Geometry is supplied later solely for the source display.
                 ring: 0.0,
                 score: rank(candidate),
                 rung: 0.0,
                 slice: None,
+                source: if candidate.stem {
+                    Source::Drums
+                } else {
+                    Source::Mix
+                },
             });
             chosen.push(candidate);
             break;

@@ -16,6 +16,8 @@ mod instrument;
 pub mod programme;
 pub mod rhythm;
 pub mod source;
+pub mod stems;
+pub mod styles;
 pub use crate::beat_composer as composer;
 pub use crate::beat_pattern as pattern;
 

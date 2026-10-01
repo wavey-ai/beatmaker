@@ -638,6 +638,8 @@ pub fn reel(request: &ComposerRequest) -> crate::beatmaker::programme::Soundtrac
             gain: 0.8,
             offset: 0.0,
             rate: 1.0,
+            source: None,
+            send: 0.0,
         })
         .collect();
     let duration = request

@@ -1,4 +1,7 @@
 //! Beatmaker arrangements, source placement, and finite stereo rendering.
+use super::source::SourceHook;
+use super::stems::{Audio, Source};
+pub use super::styles::Style;
 use crate::beat_pattern::{self, Hit, Pattern, SourceProfile};
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +29,12 @@ pub struct Analysis {
     pub energy_fps: f64,
     pub energy: Vec<f64>,
     pub profile: SourceProfile,
+    /// The vocals stem's level at `energy_fps`. Empty without stems.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vocal_energy: Vec<f64>,
+    /// The host supplied the record's stems.
+    #[serde(default)]
+    pub stems: bool,
 }
 
 #[derive(Deserialize)]
@@ -91,14 +100,36 @@ pub fn promo_feels(bpm: f64, detected_bpm: f64, profile: &SourceProfile) -> Vec<
     let heavy = profile.low > 0.45;
     let busy = profile.transient > 0.35;
     if doubled {
-        return if heavy { vec!["dubstep", "dub", "jungle"] } else { vec!["dubstep", "hiphop", "footwork"] };
+        return if heavy {
+            vec!["dubstep", "dub", "jungle"]
+        } else {
+            vec!["dubstep", "hiphop", "footwork"]
+        };
     }
     match bpm {
-        b if b < 100.0 => if heavy { vec!["dub", "hiphop"] } else { vec!["hiphop", "dub"] },
+        b if b < 100.0 => {
+            if heavy {
+                vec!["dub", "hiphop"]
+            } else {
+                vec!["hiphop", "dub"]
+            }
+        }
         b if b < 118.0 => vec!["hiphop", "house"],
-        b if b < 128.0 => if busy { vec!["house", "garage", "hiphop"] } else { vec!["house", "hiphop"] },
+        b if b < 128.0 => {
+            if busy {
+                vec!["house", "garage", "hiphop"]
+            } else {
+                vec!["house", "hiphop"]
+            }
+        }
         b if b < 138.0 => vec!["garage", "house"],
-        b if b < 152.0 => if heavy { vec!["dubstep", "garage"] } else { vec!["garage", "dubstep", "footwork"] },
+        b if b < 152.0 => {
+            if heavy {
+                vec!["dubstep", "garage"]
+            } else {
+                vec!["garage", "dubstep", "footwork"]
+            }
+        }
         b if b < 166.0 => vec!["jungle", "footwork"],
         _ => vec!["jungle", "footwork", "dubstep"],
     }
@@ -126,6 +157,12 @@ pub struct ArrangeInput {
     pub chop_mix: f64,
     #[serde(default)]
     pub soundtrack_preset: Option<SoundtrackPreset>,
+    /// The promo style. Older drafts name a `soundtrack_preset` instead.
+    #[serde(default)]
+    pub style: Option<Style>,
+    /// The hook the kit was cut from, so the record can be played from it.
+    #[serde(default)]
+    pub hook: Option<SourceHook>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -154,6 +191,75 @@ pub struct SourceWindow {
     pub at: f64,
     pub source_start: f64,
     pub duration: f64,
+    /// What the window plays. The vocals go to the vocal bus, the rest to
+    /// the music bus.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Source>,
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub gain: f64,
+    /// Playback speed: the source bar stretched to the pattern's bar.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub rate: f64,
+    /// Fade in and out, in seconds.
+    #[serde(default = "window_fade", skip_serializing_if = "is_window_fade")]
+    pub fade: f64,
+}
+
+impl SourceWindow {
+    /// A window of the mix at its own speed, with the default fade.
+    pub fn new(at: f64, source_start: f64, duration: f64) -> Self {
+        Self {
+            at,
+            source_start,
+            duration,
+            source: None,
+            gain: 1.0,
+            rate: 1.0,
+            fade: window_fade(),
+        }
+    }
+}
+
+fn is_one(value: &f64) -> bool {
+    *value == 1.0
+}
+fn window_fade() -> f64 {
+    0.02
+}
+fn is_window_fade(value: &f64) -> bool {
+    *value == 0.02
+}
+
+/// A turntable move on a stretch of the record.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ScratchKind {
+    /// Forward and back with the fader open.
+    Baby,
+    /// Forward and back, cut on the return.
+    Forward,
+    /// The fader cuts the sound off as the hand turns: a chirp.
+    Chirp,
+    /// A slow push with the fader flicked open and shut.
+    Transformer,
+    /// The record pulled back hard, out of the mix.
+    Backspin,
+}
+
+/// A scratch: `source_start` is where the hand holds the record, `depth`
+/// how far one stroke moves it, and `period` how long one stroke takes.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Scratch {
+    pub at: f64,
+    pub duration: f64,
+    pub source_start: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Source>,
+    pub kind: ScratchKind,
+    pub period: f64,
+    pub depth: f64,
+    pub gain: f64,
 }
 
 /// A pad played backwards so that it ends at `at + duration`: a riser.
@@ -192,6 +298,25 @@ pub struct Fx {
     /// Bus compression, saturation, loudness and a true-peak ceiling.
     #[serde(default)]
     pub master: bool,
+    /// Low-pass cutoff points on the vocal bus, as (seconds, hertz).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vocal_filter: Vec<[f64; 2]>,
+    /// Spans where the vocals duck the music bus, as (from, to, depth):
+    /// the words sit on top of the record rather than inside it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vocal_duck: Vec<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scratches: Vec<Scratch>,
+    /// The music bus's level against the beat's, in dB. The renderer
+    /// measures both and sets the music bus to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance: Option<f64>,
+    /// The vocal bus's level against the music bus's (or the beat's), in dB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vocal_balance: Option<f64>,
+    /// Reverb decay, in seconds, for hits with a send.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverb: Option<f64>,
 }
 
 impl Fx {
@@ -203,6 +328,12 @@ impl Fx {
             && self.gaps.is_empty()
             && self.stop.is_none()
             && !self.master
+            && self.vocal_filter.is_empty()
+            && self.vocal_duck.is_empty()
+            && self.scratches.is_empty()
+            && self.balance.is_none()
+            && self.vocal_balance.is_none()
+            && self.reverb.is_none()
     }
 }
 
@@ -233,6 +364,8 @@ pub struct Programme {
     pub source_windows: Vec<SourceWindow>,
     pub hits: Vec<ProgrammeHit>,
     pub sections: Vec<Section>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<Style>,
     pub pattern: Pattern,
     pub step_times: Vec<f64>,
     pub cycle_duration: f64,
@@ -378,11 +511,7 @@ fn tune_windows(
         let length = phrase.1.min(duration - at);
         // A phrase is a phrase: never place a fragment.
         if length >= source_bar * 2.0 {
-            windows.push(SourceWindow {
-                at,
-                source_start: phrase.0,
-                duration: length,
-            });
+            windows.push(SourceWindow::new(at, phrase.0, length));
         }
         at += length + gap;
         index += 1;
@@ -390,307 +519,44 @@ fn tune_windows(
     windows
 }
 
-struct Arc {
-    sections: Vec<Section>,
-    hits: Vec<ProgrammeHit>,
-    fx: Fx,
-}
-
-/// The promo shape for a hook kit. The hook is heard filtered first, a roll
-/// and an opening filter build to the drop, the drop lands with the whole
-/// kit and the flip, and the clip ends on one clean hit. Long clips take a
-/// break and a second build. Every strike stays on the pattern's clock.
-fn promo_arc(pattern: &Pattern, timeline: &beat_pattern::Timeline, duration: f64) -> Arc {
-    let beat = 60.0 / pattern.bpm;
-    let bar = beat * 4.0;
-    let step = beat / 4.0;
-    let loop_bars = pattern.bars.clamp(1, 4);
-    let variation = pattern.variation as usize;
-    let total = duration / bar;
-    // The last whole bar line that leaves a beat and a half to ring out.
-    let button_bar = ((duration - beat * 1.5) / bar).floor().max(2.0) as usize;
-    let release_bars = ((total * 0.12).round() as usize).clamp(1, 2).min(button_bar - 1);
-    let body = button_bar - release_bars;
-    let mut build_bars = ((total * 0.12).round() as usize).clamp(1, 2);
-    let mut intro_bars = ((total * 0.25).round() as usize).clamp(1, 4);
-    while intro_bars + build_bars + 1 > body && intro_bars > 1 {
-        intro_bars -= 1;
-    }
-    while intro_bars + build_bars + 1 > body && build_bars > 1 {
-        build_bars -= 1;
-    }
-    let drop_bar = (intro_bars + build_bars).min(body.saturating_sub(1)).max(1);
-    let drop_bars = body.saturating_sub(drop_bar).max(1);
-    let release_at = (drop_bar + drop_bars) as f64 * bar;
-    let button = button_bar as f64 * bar;
-    // A long drop breaks in its middle and builds again.
-    let rebuild = (drop_bars >= 12).then(|| {
-        let at = drop_bar + (drop_bars / 2 / 4) * 4;
-        (at, at + 2, at + 3)
-    });
-    let build_bars = build_bars.min(drop_bar);
-    let intro_bars = drop_bar - build_bars;
-    let mut names: Vec<(f64, &str)> = vec![
-        (0.0, "HOOK"),
-        (intro_bars as f64 * bar, "BUILD"),
-        (drop_bar as f64 * bar, "DROP"),
-    ];
-    if let Some((breaks, builds, drops)) = rebuild {
-        names.push((breaks as f64 * bar, "BREAK"));
-        names.push((builds as f64 * bar, "BUILD"));
-        names.push((drops as f64 * bar, "DROP"));
-    }
-    names.push((release_at.min(duration - beat), "RELEASE"));
-    let sections: Vec<Section> = names
-        .iter()
-        .enumerate()
-        .map(|(index, (at, name))| Section {
-            at: *at,
-            end: names.get(index + 1).map_or(duration, |next| next.0),
-            name: (*name).into(),
-        })
-        .collect();
-    let section_at = |at: f64| sections.iter().rposition(|s| s.at <= at + 1e-9).unwrap_or(0);
-
-    let role = |layer: usize| beat_pattern::role_index(&pattern.layers[layer].name);
-    let hook = |layer: usize| pattern.layers[layer].hook;
-    // The main voice of each role is the one with the most strikes.
-    let main = |wanted: usize| {
-        (0..pattern.layers.len())
-            .filter(|&layer| role(layer) == wanted && hook(layer).is_none())
-            .max_by_key(|&layer| pattern.layers[layer].notes.len())
-    };
-    let slice_layer = |slice: usize| (0..pattern.layers.len()).find(|&l| hook(l) == Some(slice));
-    let (kick, snare, hat) = (main(0), main(1), main(2));
-    let mut hits: Vec<ProgrammeHit> = Vec::new();
-    let mut fx = Fx {
-        master: true,
-        music: pattern
-            .layers
-            .iter()
-            .filter(|layer| layer.hook.is_some())
-            .map(|layer| layer.pad)
-            .collect(),
-        ..Fx::default()
-    };
-    let strike = |hits: &mut Vec<ProgrammeHit>, layer: usize, at: f64, steps: f64, velocity: f64, repeats: usize| {
-        let source = &pattern.layers[layer];
-        let length = (steps * step).min(duration - at).max(0.005);
-        let repeats = repeats.clamp(1, 4);
-        let interval = length / repeats as f64;
-        for index in 0..repeats {
-            let start = at + index as f64 * interval;
-            if start >= duration {
-                break;
-            }
-            hits.push(ProgrammeHit {
-                note: Hit {
-                    layer,
-                    pad: source.pad,
-                    step: ((start / step).round() as usize) % (loop_bars * 16),
-                    at: start,
-                    duration: if repeats > 1 { interval * 0.92 } else { length },
-                    velocity: velocity.clamp(0.01, 1.0) * if repeats > 1 { 0.8 + 0.2 * index as f64 / (repeats - 1) as f64 } else { 1.0 },
-                    gain: source.gain.clamp(0.0, 1.0) * 0.85,
-                    offset: source.offset.clamp(0.0, 0.99),
-                    rate: 1.0,
-                },
-                section: 0,
-            });
-        }
-    };
-    // Place one bar of the loop, keeping the strikes `keep` allows.
-    let place = |hits: &mut Vec<ProgrammeHit>, loop_bar: usize, at: f64, keep: &dyn Fn(usize, &Hit) -> Option<f64>| {
-        let from = (loop_bar % loop_bars) as f64 * bar;
-        for original in &timeline.hits {
-            if original.at < from - 1e-9 || original.at >= from + bar - 1e-9 {
-                continue;
-            }
-            let Some(scale) = keep(original.layer, original) else {
-                continue;
-            };
-            let start = at + original.at - from;
-            if start >= duration {
-                continue;
-            }
-            let mut note = original.clone();
-            note.at = start;
-            note.duration = note.duration.min(duration - start);
-            note.velocity = (note.velocity * scale).clamp(0.01, 1.0);
-            hits.push(ProgrammeHit { note, section: 0 });
-        }
-    };
-    let is_hook = |layer: usize| hook(layer).is_some();
-
-    // HOOK: the record's own phrase, muffled, with hats joining halfway.
-    for index in 0..intro_bars {
-        let at = index as f64 * bar;
-        let hats = index * 2 >= intro_bars;
-        place(&mut hits, index % 2, at, &|layer, _| {
-            if is_hook(layer) {
-                Some(0.92)
-            } else if hats && Some(layer) == hat {
-                Some(0.55)
-            } else {
-                None
-            }
-        });
-    }
-    let build_at = sections[1].at;
-    let drop_at = drop_bar as f64 * bar;
-    fx.filter.push([0.0, 420.0]);
-    fx.filter.push([build_at, 1400.0]);
-    // BUILD (and a second build in long clips): a four-to-the-floor kick,
-    // a snare roll that doubles each half bar, and the first slice stuttering.
-    let mut builds = vec![(build_at, drop_at)];
-    if let Some((_, builds_bar, drops_bar)) = rebuild {
-        builds.push((builds_bar as f64 * bar, drops_bar as f64 * bar));
-    }
-    for (index, &(from, to)) in builds.iter().enumerate() {
-        let length = to - from;
-        let mut at = from;
-        while at < to - 1e-9 {
-            let progress = (at - from) / length;
-            let remaining = to - at;
-            let on_beat = (((at - from) / beat).round() * beat - (at - from)).abs() < 1e-6;
-            if let Some(kick) = kick.filter(|_| on_beat && remaining > beat * 0.99) {
-                strike(&mut hits, kick, at, 2.0, 0.78 + 0.18 * progress, 1);
-            }
-            // Quarter notes, then eighths, then sixteenths into the drop.
-            let division: f64 = if remaining > bar + 1e-9 {
-                4.0
-            } else if remaining > bar * 0.5 + 1e-9 {
-                2.0
-            } else {
-                1.0
-            };
-            if let Some(snare) = snare {
-                let repeats = if remaining <= beat + 1e-9 { 2 } else { 1 };
-                strike(&mut hits, snare, at, division.min(2.0), 0.34 + 0.62 * progress, repeats);
-            }
-            if let Some(layer) = slice_layer(0) {
-                strike(&mut hits, layer, at, (division * 0.9).min(3.6), 0.62 + 0.3 * progress, 1);
-            }
-            at += division * step;
-        }
-        // The end of the build: a reverse riser, a gap or a tape stop.
-        let ending = (variation + index) % 3;
-        if ending == 0 {
-            if let Some(layer) = slice_layer(7).or_else(|| slice_layer(0)) {
-                fx.reverse.push(ReverseHit {
-                    at: to - beat,
-                    pad: pattern.layers[layer].pad,
-                    duration: beat,
-                    gain: 0.8,
-                });
-            }
-        } else if ending == 1 {
-            fx.gaps.push([to - beat * 0.5, to]);
-        } else if fx.stop.is_none() {
-            fx.stop = Some([to - beat, to]);
-        } else {
-            fx.gaps.push([to - beat * 0.5, to]);
-        }
-        fx.filter.push([to - beat * 0.5, 14000.0]);
-        fx.filter.push([to, 20000.0]);
-    }
-    // DROP: the whole loop from its first bar, with an impact on the one.
-    let mut drop_starts = vec![(drop_bar, rebuild.map_or(drop_bar + drop_bars, |r| r.0))];
-    if let Some((_, _, drops)) = rebuild {
-        drop_starts.push((drops, drop_bar + drop_bars));
-    }
-    for &(first, last) in &drop_starts {
-        for index in first..last {
-            let at = index as f64 * bar;
-            place(&mut hits, index - first, at, &|_, _| Some(1.0));
-        }
-        let at = first as f64 * bar;
-        for layer in [kick, snare].into_iter().flatten() {
-            strike(&mut hits, layer, at, 4.0, 1.0, 1);
-        }
-        fx.duck.push([at, last as f64 * bar, 0.42]);
-    }
-    if let Some((breaks, builds, _)) = rebuild {
-        // BREAK: drums out, the hook under a closing filter.
-        for index in breaks..builds {
-            let at = index as f64 * bar;
-            place(&mut hits, index - breaks, at, &|layer, _| {
-                if is_hook(layer) {
-                    Some(0.9)
-                } else if Some(layer) == hat {
-                    Some(0.6)
-                } else {
-                    None
-                }
-            });
-        }
-        fx.filter.push([breaks as f64 * bar, 20000.0]);
-        fx.filter.push([breaks as f64 * bar + beat, 900.0]);
-        fx.filter.push([builds as f64 * bar, 1400.0]);
-    }
-    // RELEASE: kick, snare and hook; then a stutter tag and the button.
-    for index in (drop_bar + drop_bars)..button_bar {
-        let at = index as f64 * bar;
-        let last = index + 1 == button_bar;
-        place(&mut hits, index - drop_bar, at, &|layer, hit| {
-            let tag = last && hit.at % bar >= beat * 3.0 - 1e-9;
-            if tag && is_hook(layer) {
-                None
-            } else if Some(layer) == hat || (tag && !is_hook(layer) && Some(layer) != kick) {
-                None
-            } else {
-                Some(1.0)
-            }
-        });
-        if last {
-            if let Some(layer) = slice_layer(7).or_else(|| slice_layer(0)) {
-                for sixteenth in 0..4 {
-                    strike(&mut hits, layer, at + beat * 3.0 + sixteenth as f64 * step, 0.95, 0.7 + 0.08 * sixteenth as f64, 1);
-                }
-            }
+impl SoundtrackPreset {
+    /// The style that replaced each soundtrack preset.
+    pub fn style(self) -> Style {
+        match self {
+            SoundtrackPreset::Chops => Style::Chop,
+            SoundtrackPreset::ChopTune
+            | SoundtrackPreset::Build
+            | SoundtrackPreset::TuneToChops => Style::Mashup,
+            SoundtrackPreset::Tune => Style::Cinematic,
         }
     }
-    for layer in [kick, snare].into_iter().flatten() {
-        strike(&mut hits, layer, button, 4.0, 1.0, 1);
-    }
-    // After the button the hook carries on alone, each beat quieter, under
-    // a closing filter: the record fading out rather than stopping dead.
-    let mut beat_at = button;
-    let mut index = 0;
-    while beat_at < duration - step {
-        if let Some(layer) = slice_layer(index % 8) {
-            strike(&mut hits, layer, beat_at, 4.0, 0.95 * 0.78_f64.powi(index as i32), 1);
-        }
-        beat_at += beat;
-        index += 1;
-    }
-    fx.filter.push([button, 20000.0]);
-    fx.filter.push([button + beat * 0.5, 9000.0]);
-    fx.filter.push([duration, 500.0]);
-    fx.kicks = hits
-        .iter()
-        .filter(|hit| Some(hit.note.layer) == kick)
-        .map(|hit| hit.note.at)
-        .collect();
-    fx.kicks.sort_by(f64::total_cmp);
-    fx.kicks.dedup_by(|a, b| (*a - *b).abs() < 0.03);
-    fx.filter.sort_by(|a, b| a[0].total_cmp(&b[0]));
-    // The gap is silent in the picture's edit too.
-    hits.retain(|hit| {
-        !fx.gaps
-            .iter()
-            .any(|gap| hit.note.at >= gap[0] - 1e-9 && hit.note.at < gap[1] - 1e-9)
-    });
-    for hit in &mut hits {
-        hit.section = section_at(hit.note.at);
-    }
-    hits.sort_by(|a, b| a.note.at.total_cmp(&b.note.at).then(a.note.layer.cmp(&b.note.layer)));
-    Arc { sections, hits, fx }
 }
 
 pub fn arrange(mut input: ArrangeInput) -> Programme {
     input.pattern.bpm = bound(input.pattern.bpm, 120.0, 40.0, 220.0);
     let duration = bound(input.seconds, 15.0, 5.0, 60.0);
+    let hook_kit = input
+        .pattern
+        .layers
+        .iter()
+        .any(|layer| layer.hook.is_some());
+    let style = input
+        .style
+        .or_else(|| input.soundtrack_preset.map(SoundtrackPreset::style));
+    let hook = input
+        .hook
+        .clone()
+        .filter(|hook| hook.rate > 0.0 && hook.beats.len() == 9 && hook.beat_frames > 0.0);
+    // A style that plays the record takes the record's own tempo, so the
+    // record and the kit share one clock without stretching either.
+    if let (Some(style), Some(hook)) = (style, &hook) {
+        if hook_kit && style.plays_record() && (40.0..=220.0).contains(&hook.bpm) {
+            input.pattern.bpm = (hook.bpm * 100.0).round() / 100.0;
+        }
+    }
+    if hook_kit {
+        return styled(input, style.unwrap_or_default(), hook, duration);
+    }
     let bpm = input.pattern.bpm;
     let beat = 60.0 / bpm;
     let timeline = beat_pattern::timeline(input.pattern.clone());
@@ -721,7 +587,13 @@ pub fn arrange(mut input: ArrangeInput) -> Programme {
                 bpm: input.analysis.bpm,
             })
         });
-    let source_windows = match input.soundtrack_preset {
+    let preset = input.soundtrack_preset.or(match style {
+        Some(Style::Mashup) => Some(SoundtrackPreset::ChopTune),
+        Some(Style::Cinematic) => Some(SoundtrackPreset::Tune),
+        Some(_) => Some(SoundtrackPreset::Chops),
+        None => None,
+    });
+    let source_windows = match preset {
         Some(SoundtrackPreset::Tune) => tune_windows(
             &input.analysis,
             duration,
@@ -732,9 +604,6 @@ pub fn arrange(mut input: ArrangeInput) -> Programme {
         ),
         _ => Vec::new(),
     };
-    let arc = (input.pattern.origin == beat_pattern::Origin::Autopilot
-        && input.pattern.layers.iter().any(|layer| layer.hook.is_some()))
-    .then(|| promo_arc(&input.pattern, &timeline, duration));
     // Section boundaries use whole bars where the clip length permits it.
     let mut boundaries = vec![0.0];
     for fraction in [0.2, 0.4, 0.8] {
@@ -744,21 +613,16 @@ pub fn arrange(mut input: ArrangeInput) -> Programme {
         boundaries.push(target.clamp(lower, upper.max(lower)));
     }
     boundaries.push(duration);
-    let sections: Vec<_> = arc.as_ref().map_or_else(
-        || {
-            ["HOOK", "BUILD", "DROP", "RELEASE"]
-                .iter()
-                .enumerate()
-                .map(|(index, name)| Section {
-                    at: boundaries[index],
-                    end: boundaries[index + 1],
-                    name: (*name).into(),
-                })
-                .collect()
-        },
-        |arc| arc.sections.clone(),
-    );
-    let mix_cues = match input.soundtrack_preset {
+    let sections: Vec<_> = ["HOOK", "BUILD", "DROP", "RELEASE"]
+        .iter()
+        .enumerate()
+        .map(|(index, name)| Section {
+            at: boundaries[index],
+            end: boundaries[index + 1],
+            name: (*name).into(),
+        })
+        .collect();
+    let mix_cues = match preset {
         None => Vec::new(),
         Some(SoundtrackPreset::Chops) => vec![MixCue {
             at: 0.0,
@@ -800,18 +664,12 @@ pub fn arrange(mut input: ArrangeInput) -> Programme {
     let chop_mix = mix_cues
         .first()
         .map_or_else(|| bound(input.chop_mix, 1.0, 0.0, 1.0), |cue| cue.chop_mix);
-    let (mut hits, fx) = match arc {
-        Some(arc) => (arc.hits, arc.fx),
-        None => (Vec::new(), Fx {
-            master: true,
-            ..Fx::default()
-        }),
+    let mut hits = Vec::new();
+    let fx = Fx {
+        master: true,
+        ..Fx::default()
     };
-    let cycles = if hits.is_empty() {
-        (duration / timeline.duration_seconds).ceil() as usize
-    } else {
-        0
-    };
+    let cycles = (duration / timeline.duration_seconds).ceil() as usize;
     for cycle in 0..cycles {
         for original in &timeline.hits {
             let at = cycle as f64 * timeline.duration_seconds + original.at;
@@ -864,11 +722,45 @@ pub fn arrange(mut input: ArrangeInput) -> Programme {
         source_windows,
         hits,
         sections,
+        style,
         pattern: input.pattern,
         step_times: timeline.step_times,
         cycle_duration: timeline.duration_seconds,
         turn_cycles: timeline.turn_cycles,
         fx,
+    }
+}
+
+/// A hook kit arranged by its style.
+fn styled(input: ArrangeInput, style: Style, hook: Option<SourceHook>, duration: f64) -> Programme {
+    let timeline = beat_pattern::timeline(input.pattern.clone());
+    let record = super::styles::Record {
+        hook: hook.as_ref(),
+        stems: input.analysis.stems,
+        duration: input.analysis.duration,
+    };
+    let arranged = super::styles::arrange(style, &input.pattern, &timeline, duration, &record);
+    let source_start = hook
+        .as_ref()
+        .map_or(0.0, |hook| hook.beats[0] as f64 / hook.rate)
+        .clamp(0.0, input.analysis.duration.max(0.0));
+    Programme {
+        version: 1,
+        duration,
+        bpm: input.pattern.bpm,
+        beat: 60.0 / input.pattern.bpm,
+        source_start,
+        chop_mix: 1.0,
+        mix_cues: Vec::new(),
+        source_windows: arranged.windows,
+        hits: arranged.hits,
+        sections: arranged.sections,
+        style: Some(style),
+        pattern: input.pattern,
+        step_times: timeline.step_times,
+        cycle_duration: timeline.duration_seconds,
+        turn_cycles: timeline.turn_cycles,
+        fx: arranged.fx,
     }
 }
 
@@ -881,6 +773,8 @@ pub struct Pad {
     pub frame_count: usize,
     #[serde(default = "one")]
     pub rate: f64,
+    #[serde(default)]
+    pub source: Source,
 }
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -932,6 +826,8 @@ pub fn audition(input: AuditionInput) -> Soundtrack {
             gain: 0.65,
             offset: 0.0,
             rate: 1.0,
+            source: None,
+            send: 0.0,
         });
     Soundtrack {
         duration: hit
@@ -961,10 +857,51 @@ pub fn render(
     channels: usize,
     input: &RenderInput,
 ) -> Result<Vec<f32>, String> {
-    if !(8_000..=192_000).contains(&sample_rate)
-        || !(1..=2).contains(&channels)
-        || samples.len() < channels * 2
-    {
+    render_audio(&Audio::new(samples, channels, None)?, sample_rate, input)
+}
+
+/// One sample of `source` at a fractional frame, linearly interpolated.
+#[inline]
+fn read(audio: &Audio, source: Source, position: f64, channel: usize) -> f32 {
+    let at = position.floor();
+    if at < 0.0 {
+        return 0.0;
+    }
+    let at = at as usize;
+    if at + 1 >= audio.frames {
+        return 0.0;
+    }
+    let fraction = (position - at as f64) as f32;
+    let a = audio.sample(source, at, channel);
+    let b = audio.sample(source, at + 1, channel);
+    a + (b - a) * fraction
+}
+
+/// RMS of the 50 ms blocks of a stereo bus that are not silent.
+fn active_level(bus: &[f32], rate: f64) -> f64 {
+    let block = ((rate * 0.05) as usize).max(1) * 2;
+    let levels: Vec<f64> = bus
+        .chunks(block)
+        .map(|chunk| chunk.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / chunk.len() as f64)
+        .filter(|energy| *energy > 1e-8)
+        .collect();
+    if levels.is_empty() {
+        0.0
+    } else {
+        (levels.iter().sum::<f64>() / levels.len() as f64).sqrt()
+    }
+}
+
+/// `render` from the mix and, when present, its stems. Each pad, hit,
+/// window and scratch plays its own source. The beat stays dry; the music
+/// bus takes the filter, the kick's duck and the vocals' duck; the vocal bus
+/// sits on top; hits with a send feed one reverb.
+pub fn render_audio(
+    audio: &Audio,
+    sample_rate: u32,
+    input: &RenderInput,
+) -> Result<Vec<f32>, String> {
+    if !(8_000..=192_000).contains(&sample_rate) || audio.frames < 2 {
         return Err("Invalid source audio.".into());
     }
     let programme = &input.programme;
@@ -976,21 +913,23 @@ pub fn render(
         || programme.source_windows.len() > 4_096
         || input.pads.len() > 16
         || fx.filter.len() > 256
+        || fx.vocal_filter.len() > 256
         || fx.duck.len() > 64
+        || fx.vocal_duck.len() > 64
         || fx.kicks.len() > 4_096
         || fx.reverse.len() > 64
         || fx.gaps.len() > 64
+        || fx.scratches.len() > 256
     {
         return Err("Invalid soundtrack bounds.".into());
     }
-    let frames = samples.len() / channels;
+    let frames = audio.frames;
     let rate = f64::from(sample_rate);
     let length = (programme.duration * rate).ceil() as usize;
     let mut out = vec![0.0_f32; length * 2];
-    // The music bus carries the source and the hook slices, so the filter
-    // and the kick's duck touch the tune and leave the drums dry.
-    let bussed = !fx.filter.is_empty() || !fx.duck.is_empty();
-    let mut music = if bussed { vec![0.0_f32; length * 2] } else { Vec::new() };
+    let mut music = vec![0.0_f32; length * 2];
+    let mut vocal = vec![0.0_f32; length * 2];
+    let mut send = vec![0.0_f32; length * 2];
     let wet_at = |seconds: f64| {
         let mut wet = bound(programme.chop_mix, 1.0, 0.0, 1.0);
         for cue in &programme.mix_cues {
@@ -1009,51 +948,53 @@ pub fn render(
     };
     let source_start =
         (bound(programme.source_start, 0.0, 0.0, frames as f64 / rate) * rate).round() as usize;
+    // Placed windows replace the continuous pass: when a soundtrack is
+    // sampled, the source is only heard in its quoted windows.
+    if programme.source_windows.is_empty()
+        && (programme.chop_mix < 1.0 || programme.mix_cues.iter().any(|cue| cue.chop_mix < 1.0))
     {
-        let target = if bussed { &mut music } else { &mut out };
-        // Placed windows replace the continuous pass: when a soundtrack is
-        // sampled, the source is only heard in its quoted windows.
-        if programme.source_windows.is_empty()
-            && (programme.chop_mix < 1.0 || programme.mix_cues.iter().any(|cue| cue.chop_mix < 1.0))
-        {
-            for frame in 0..length.min(frames.saturating_sub(source_start)) {
-                let wet = wet_at(frame as f64 / rate);
-                for channel in 0..2 {
-                    target[frame * 2 + channel] = f32::from(
-                        samples[(source_start + frame) * channels + channel.min(channels - 1)],
-                    ) / 32768.0
-                        * (1.0 - wet);
-                }
+        for frame in 0..length.min(frames.saturating_sub(source_start)) {
+            let wet = wet_at(frame as f64 / rate);
+            for channel in 0..2 {
+                music[frame * 2 + channel] =
+                    audio.sample(Source::Mix, source_start + frame, channel) * (1.0 - wet);
             }
         }
-        // Each quoted window fades in and out, so one sample gives way to the
-        // next instead of clicking straight from one part of the tune to another.
-        let window_ramp = (rate * 0.02).round().max(1.0) as usize;
-        for window in &programme.source_windows {
-            if !window.at.is_finite()
-                || !window.source_start.is_finite()
-                || !window.duration.is_finite()
-                || window.at < 0.0
-                || window.at >= programme.duration
-                || window.duration <= 0.0
-            {
-                continue;
-            }
-            let first = (window.at * rate).round() as usize;
-            let from =
-                (bound(window.source_start, 0.0, 0.0, frames as f64 / rate) * rate).round() as usize;
-            let count = ((window.duration * rate).floor() as usize)
-                .min(length.saturating_sub(first))
-                .min(frames.saturating_sub(from));
-            for frame in 0..count {
-                let edge = (frame as f32 / window_ramp as f32)
-                    .min((count - 1 - frame) as f32 / window_ramp as f32)
-                    .min(1.0);
-                for channel in 0..2 {
-                    let seat = channel.min(channels - 1);
-                    target[(first + frame) * 2 + channel] +=
-                        f32::from(samples[(from + frame) * channels + seat]) / 32768.0 * edge;
-                }
+    }
+    // Each quoted window fades in and out, so one sample gives way to the
+    // next instead of clicking straight from one part of the tune to another.
+    for window in &programme.source_windows {
+        if !window.at.is_finite()
+            || !window.source_start.is_finite()
+            || !window.duration.is_finite()
+            || window.at < 0.0
+            || window.at >= programme.duration
+            || window.duration <= 0.0
+        {
+            continue;
+        }
+        let source = window.source.unwrap_or_default();
+        let target = if source.is_vocal() {
+            &mut vocal
+        } else {
+            &mut music
+        };
+        let speed = bound(window.rate, 1.0, 0.5, 2.0);
+        let gain = bound(window.gain, 1.0, 0.0, 4.0) as f32;
+        let ramp = (bound(window.fade, 0.02, 0.001, 8.0) * rate)
+            .round()
+            .max(1.0) as usize;
+        let first = (window.at * rate).round() as usize;
+        let from = bound(window.source_start, 0.0, -60.0, frames as f64 / rate) * rate;
+        let count = ((window.duration * rate).floor() as usize).min(length.saturating_sub(first));
+        for frame in 0..count {
+            let edge = (frame as f32 / ramp as f32)
+                .min((count - 1 - frame) as f32 / ramp as f32)
+                .min(1.0);
+            let position = from + frame as f64 * speed;
+            for channel in 0..2 {
+                target[(first + frame) * 2 + channel] +=
+                    read(audio, source, position, channel) * gain * edge;
             }
         }
     }
@@ -1072,14 +1013,22 @@ pub fn render(
         if !hit.at.is_finite() || hit.at < 0.0 || hit.at >= programme.duration {
             continue;
         }
-        let target = if bussed && fx.music.contains(&hit.pad) { &mut music } else { &mut out };
+        let source = hit.source.unwrap_or(pad.source);
+        let target = if source.is_vocal() {
+            &mut vocal
+        } else if fx.music.contains(&hit.pad) {
+            &mut music
+        } else {
+            &mut out
+        };
         let speed = bound(pad.rate, 1.0, 0.1, 8.0) * bound(hit.rate, 1.0, 0.5, 2.0);
         let end = pad.start_frame.saturating_add(pad.frame_count).min(frames);
         let from = pad.start_frame.saturating_add(
             (bound(hit.offset, 0.0, 0.0, 0.99) * pad.frame_count as f64).round() as usize,
         );
         let first = (hit.at * rate).round() as usize;
-        let available = (end.saturating_sub(from.saturating_add(1)) as f64 / speed).floor() as usize;
+        let available =
+            (end.saturating_sub(from.saturating_add(1)) as f64 / speed).floor() as usize;
         let gated = (bound(hit.duration, 0.0, 0.0, 60.0) * rate).floor() as usize;
         // A gate that ends before its sample does fades over the ramp past
         // the gate, so a slice followed by the next beat of the same audio
@@ -1091,33 +1040,55 @@ pub fn render(
         };
         let count = count.min(length.saturating_sub(first));
         let gain = (bound(hit.gain, 0.0, 0.0, 1.0) * bound(hit.velocity, 0.0, 0.0, 1.0)) as f32;
+        let sent = bound(hit.send, 0.0, 0.0, 1.0) as f32;
         for frame in 0..count {
             let position = from as f64 + frame as f64 * speed;
-            let at = position.floor() as usize;
-            if at + 1 >= frames {
-                break;
-            }
-            let fraction = (position - at as f64) as f32;
             let edge = (frame as f32 / ramp as f32)
                 .min(1.0 - (frame as f32 - body as f32).max(0.0) / ramp as f32)
                 .clamp(0.0, 1.0);
+            let wet = wet_at((first + frame) as f64 / rate);
             for channel in 0..2 {
-                let seat = channel.min(channels - 1);
-                let a = f32::from(samples[at * channels + seat]);
-                let b = f32::from(samples[(at + 1) * channels + seat]);
-                target[(first + frame) * 2 + channel] += (a + (b - a) * fraction) / 32768.0
-                    * gain
-                    * wet_at((first + frame) as f64 / rate)
-                    * edge;
+                let value = read(audio, source, position, channel) * gain * wet * edge;
+                target[(first + frame) * 2 + channel] += value;
+                if sent > 0.0 {
+                    send[(first + frame) * 2 + channel] += value * sent;
+                }
             }
         }
     }
-    if bussed {
-        filter_bus(&mut music, rate, &fx.filter);
-        duck_bus(&mut music, rate, &fx.duck, &fx.kicks);
-        for (value, tune) in out.iter_mut().zip(&music) {
-            *value += tune;
+    for scratch in &fx.scratches {
+        scratch_into(&mut out, audio, rate, scratch);
+    }
+    // The renderer sets the bed and the vocals against the beat it hears,
+    // so a loud master and a quiet kit balance the same way.
+    let beat_level = active_level(&out, rate);
+    if let Some(balance) = fx.balance.filter(|db| db.is_finite()) {
+        let level = active_level(&music, rate);
+        if beat_level > 1e-6 && level > 1e-6 {
+            let gain = (10f64.powf(balance.clamp(-40.0, 20.0) / 20.0) * beat_level / level) as f32;
+            music.iter_mut().for_each(|value| *value *= gain);
         }
+    }
+    if let Some(balance) = fx.vocal_balance.filter(|db| db.is_finite()) {
+        let reference = active_level(&music, rate).max(beat_level);
+        let level = active_level(&vocal, rate);
+        if reference > 1e-6 && level > 1e-6 {
+            let gain = (10f64.powf(balance.clamp(-40.0, 20.0) / 20.0) * reference / level) as f32;
+            vocal.iter_mut().for_each(|value| *value *= gain);
+        }
+    }
+    filter_bus(&mut music, rate, &fx.filter);
+    duck_bus(&mut music, rate, &fx.duck, &fx.kicks);
+    vocal_duck(&mut music, &vocal, rate, &fx.vocal_duck);
+    filter_bus(&mut vocal, rate, &fx.vocal_filter);
+    if let Some(decay) = fx.reverb.filter(|decay| decay.is_finite() && *decay > 0.0) {
+        reverb(&mut send, rate, decay.clamp(0.2, 8.0));
+        for (value, wet) in out.iter_mut().zip(&send) {
+            *value += wet;
+        }
+    }
+    for ((value, tune), voice) in out.iter_mut().zip(&music).zip(&vocal) {
+        *value += tune + voice;
     }
     // A riser swells as it runs backwards into its landing point.
     for riser in &fx.reverse {
@@ -1137,9 +1108,8 @@ pub fn render(
             let swell = ((frame + 1) as f32 / count as f32).powi(2);
             let source = end - 1 - frame;
             for channel in 0..2 {
-                let seat = channel.min(channels - 1);
                 out[(first + frame) * 2 + channel] +=
-                    f32::from(samples[source * channels + seat]) / 32768.0 * gain * swell;
+                    audio.sample(pad.source, source, channel) * gain * swell;
             }
         }
     }
@@ -1151,7 +1121,10 @@ pub fn render(
         if !gap[0].is_finite() || !gap[1].is_finite() || gap[1] <= gap[0] {
             continue;
         }
-        let (from, to) = ((gap[0] * rate) as usize, ((gap[1] * rate) as usize).min(length));
+        let (from, to) = (
+            (gap[0] * rate) as usize,
+            ((gap[1] * rate) as usize).min(length),
+        );
         let lead = from.saturating_sub(gate_ramp as usize);
         for frame in lead..to {
             let level = if frame < from {
@@ -1230,7 +1203,11 @@ fn filter_bus(bus: &mut [f32], rate: f64, points: &[[f64; 2]]) {
                 (a[1].max(20.0).ln() * (1.0 - t) + b[1].max(20.0).ln() * t).exp()
             }
         };
-        if hz.is_finite() { hz.clamp(40.0, 20_000.0) } else { 20_000.0 }
+        if hz.is_finite() {
+            hz.clamp(40.0, 20_000.0)
+        } else {
+            20_000.0
+        }
     };
     let damping = 0.9; // A little resonance at the corner, which a sweep needs.
     let mut state = [[0.0_f64; 2]; 2];
@@ -1239,7 +1216,11 @@ fn filter_bus(bus: &mut [f32], rate: f64, points: &[[f64; 2]]) {
     for frame in 0..frames {
         if frame % 32 == 0 {
             let hz = cutoff(frame as f64 / rate);
-            g = if hz >= 19_999.0 { -1.0 } else { 2.0 * (std::f64::consts::PI * hz / rate).sin().min(0.99) };
+            g = if hz >= 19_999.0 {
+                -1.0
+            } else {
+                2.0 * (std::f64::consts::PI * hz / rate).sin().min(0.99)
+            };
         }
         for channel in 0..2 {
             let input = f64::from(bus[frame * 2 + channel]);
@@ -1288,6 +1269,137 @@ fn duck_bus(bus: &mut [f32], rate: f64, spans: &[[f64; 3]], kicks: &[f64]) {
         bus[frame * 2] *= level;
         bus[frame * 2 + 1] *= level;
     }
+}
+
+/// The vocals pull the music bus down by up to `depth` while they sound, with
+/// a fast attack and a phrase-length release, so the words stay in front.
+fn vocal_duck(bus: &mut [f32], vocals: &[f32], rate: f64, spans: &[[f64; 3]]) {
+    if spans.is_empty() {
+        return;
+    }
+    let reference = active_level(vocals, rate);
+    if reference <= 1e-6 {
+        return;
+    }
+    let attack = 1.0 - (-1.0 / (rate * 0.008)).exp();
+    let release = 1.0 - (-1.0 / (rate * 0.22)).exp();
+    let mut envelope = 0.0_f64;
+    for frame in 0..bus.len() / 2 {
+        let level =
+            f64::from(vocals[frame * 2].abs().max(vocals[frame * 2 + 1].abs())) / (reference * 2.0);
+        envelope += (level.min(1.0) - envelope) * if level > envelope { attack } else { release };
+        let seconds = frame as f64 / rate;
+        let Some(span) = spans.iter().find(|s| seconds >= s[0] && seconds < s[1]) else {
+            continue;
+        };
+        let gain = (1.0 - span[2].clamp(0.0, 0.9) * envelope) as f32;
+        bus[frame * 2] *= gain;
+        bus[frame * 2 + 1] *= gain;
+    }
+}
+
+/// Where the hand has moved the record, in seconds from the held point,
+/// and whether the fader is open, `t` seconds into a scratch.
+fn scratch_motion(scratch: &Scratch, t: f64) -> (f64, bool) {
+    let period = scratch.period.max(0.02);
+    let phase = (t / period).fract();
+    let depth = scratch.depth.clamp(0.0, 2.0);
+    let stroke = depth * (1.0 - (std::f64::consts::TAU * phase).cos()) / 2.0;
+    match scratch.kind {
+        ScratchKind::Baby => (stroke, true),
+        ScratchKind::Forward => (stroke, phase < 0.5),
+        // The fader closes just before the turn, so each stroke chirps.
+        ScratchKind::Chirp => (stroke, phase < 0.42),
+        ScratchKind::Transformer => {
+            let push = depth * t / scratch.duration.max(0.05);
+            (push, ((t / (period / 4.0)) as usize).is_multiple_of(2))
+        }
+        ScratchKind::Backspin => {
+            let u = (t / scratch.duration.max(0.05)).clamp(0.0, 1.0);
+            (-depth * 6.0 * (1.0 - (1.0 - u).powi(3)), true)
+        }
+    }
+}
+
+fn scratch_into(out: &mut [f32], audio: &Audio, rate: f64, scratch: &Scratch) {
+    if !scratch.at.is_finite()
+        || !scratch.duration.is_finite()
+        || !scratch.source_start.is_finite()
+        || scratch.at < 0.0
+        || scratch.duration <= 0.0
+    {
+        return;
+    }
+    let length = out.len() / 2;
+    let first = (scratch.at * rate).round() as usize;
+    let count = ((scratch.duration.min(8.0) * rate) as usize).min(length.saturating_sub(first));
+    let source = scratch.source.unwrap_or_default();
+    let gain = bound(scratch.gain, 0.0, 0.0, 1.5) as f32;
+    // The fader moves fast but not instantly: 1.5 ms either way.
+    let fader = 1.0 - (-1.0 / (rate * 0.0015)).exp() as f32;
+    let mut open = 0.0_f32;
+    for frame in 0..count {
+        let t = frame as f64 / rate;
+        let (moved, gate) = scratch_motion(scratch, t);
+        open += ((if gate { 1.0 } else { 0.0 }) - open) * fader;
+        let tail = if scratch.kind == ScratchKind::Backspin {
+            1.0 - (t / scratch.duration).clamp(0.0, 1.0) as f32
+        } else {
+            let left = (count - frame) as f32 / (rate as f32 * 0.004);
+            left.min(1.0)
+        };
+        let position = (scratch.source_start + moved) * rate;
+        for channel in 0..2 {
+            out[(first + frame) * 2 + channel] +=
+                read(audio, source, position, channel) * gain * open * tail;
+        }
+    }
+}
+
+/// A plate-like reverb: eight damped comb filters into two all-passes per
+/// side, the right side's delays a little longer for width.
+fn reverb(bus: &mut [f32], rate: f64, decay: f64) {
+    const COMBS: [f64; 4] = [0.0297, 0.0371, 0.0411, 0.0437];
+    const PASSES: [f64; 2] = [0.005, 0.0017];
+    let frames = bus.len() / 2;
+    let mut wet = vec![0.0_f32; bus.len()];
+    for channel in 0..2 {
+        let spread = 1.0 + channel as f64 * 0.023;
+        let mut lines: Vec<(Vec<f32>, usize, f32, f32)> = COMBS
+            .iter()
+            .map(|seconds| {
+                let delay = ((seconds * spread * rate) as usize).max(1);
+                let feedback = 10f64.powf(-3.0 * seconds * spread / decay) as f32;
+                (vec![0.0; delay], 0, feedback, 0.0)
+            })
+            .collect();
+        let mut passes: Vec<(Vec<f32>, usize)> = PASSES
+            .iter()
+            .map(|seconds| (vec![0.0; ((seconds * spread * rate) as usize).max(1)], 0))
+            .collect();
+        let damping = 0.28_f32;
+        for frame in 0..frames {
+            let input = bus[frame * 2 + channel];
+            let mut sum = 0.0_f32;
+            for (line, at, feedback, store) in &mut lines {
+                let output = line[*at];
+                *store = output * (1.0 - damping) + *store * damping;
+                line[*at] = input + *store * *feedback;
+                *at = (*at + 1) % line.len();
+                sum += output;
+            }
+            let mut value = sum * 0.25;
+            for (line, at) in &mut passes {
+                let delayed = line[*at];
+                let output = delayed - value * 0.7;
+                line[*at] = value + delayed * 0.7;
+                *at = (*at + 1) % line.len();
+                value = output;
+            }
+            wet[frame * 2 + channel] = value;
+        }
+    }
+    bus.copy_from_slice(&wet);
 }
 
 /// The mix slows to a halt, as a turntable does when its motor is cut:
@@ -1366,7 +1478,11 @@ fn master(out: &mut [f32], rate: f64) {
     let mut needed: Vec<f32> = (0..frames)
         .map(|frame| {
             let peak = out[frame * 2].abs().max(out[frame * 2 + 1].abs());
-            if peak > ceiling { ceiling / peak } else { 1.0 }
+            if peak > ceiling {
+                ceiling / peak
+            } else {
+                1.0
+            }
         })
         .collect();
     // Hold the lowest gain over the lookahead, then approach it linearly
@@ -1374,11 +1490,17 @@ fn master(out: &mut [f32], rate: f64) {
     let mut window = std::collections::VecDeque::<usize>::new();
     let mut held = vec![1.0_f32; frames];
     for frame in (0..frames).rev() {
-        while window.back().is_some_and(|&last| needed[last] >= needed[frame]) {
+        while window
+            .back()
+            .is_some_and(|&last| needed[last] >= needed[frame])
+        {
             window.pop_back();
         }
         window.push_back(frame);
-        while window.front().is_some_and(|&first| first > frame + lookahead) {
+        while window
+            .front()
+            .is_some_and(|&first| first > frame + lookahead)
+        {
             window.pop_front();
         }
         held[frame] = needed[*window.front().unwrap()];
@@ -1390,7 +1512,11 @@ fn master(out: &mut [f32], rate: f64) {
     let recover = (1.0 - (-1.0 / (rate * 0.06)).exp()) as f32;
     let mut gain = 1.0_f32;
     for frame in 0..frames {
-        gain = if held[frame] < gain { held[frame] } else { gain + (held[frame] - gain) * recover };
+        gain = if held[frame] < gain {
+            held[frame]
+        } else {
+            gain + (held[frame] - gain) * recover
+        };
         needed[frame] = gain;
         out[frame * 2] *= gain;
         out[frame * 2 + 1] *= gain;
@@ -1420,6 +1546,8 @@ mod tests {
             energy_fps: 20.0,
             energy,
             profile: SourceProfile::default(),
+            vocal_energy: Vec::new(),
+            stems: false,
         }
     }
 
@@ -1482,11 +1610,7 @@ mod tests {
                 source_start: 0.0,
                 chop_mix: 1.0,
                 mix_cues: Vec::new(),
-                source_windows: vec![SourceWindow {
-                    at: 1.0,
-                    source_start: 1.0,
-                    duration: 0.5,
-                }],
+                source_windows: vec![SourceWindow::new(1.0, 1.0, 0.5)],
                 hits: Vec::new(),
                 fx: Fx::default(),
             },
