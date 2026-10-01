@@ -775,6 +775,9 @@ pub struct Pad {
     pub rate: f64,
     #[serde(default)]
     pub source: Source,
+    /// How far past its beat a slice runs, as a share of the beat.
+    #[serde(default = "one")]
+    pub release: f64,
 }
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -999,6 +1002,15 @@ pub fn render_audio(
         }
     }
     let ramp = (rate * 0.004).round().max(1.0) as usize;
+    // When each lane strikes next, so a slice's release runs only as far as
+    // the lane is free.
+    let mut lanes: std::collections::HashMap<usize, Vec<f64>> = std::collections::HashMap::new();
+    for hit in &programme.hits {
+        lanes.entry(hit.layer).or_default().push(hit.at);
+    }
+    for ats in lanes.values_mut() {
+        ats.sort_by(|a, b| a.total_cmp(b));
+    }
     let find_pad = |index: usize| {
         input
             .pads
@@ -1030,6 +1042,25 @@ pub fn render_audio(
         let available =
             (end.saturating_sub(from.saturating_add(1)) as f64 / speed).floor() as usize;
         let gated = (bound(hit.duration, 0.0, 0.0, 60.0) * rate).floor() as usize;
+        // A slice keeps its last syllable: a gate that reaches the slice's
+        // beat runs on into the voice's release, as far as the lane is free.
+        let release = bound(pad.release, 1.0, 1.0, 1.5);
+        let gated = if release > 1.0 {
+            let nominal = (pad.frame_count as f64 / release / speed).round() as usize;
+            let tail = (pad.frame_count as f64 / speed) as usize - nominal;
+            if tail > 0 && gated + ramp * 2 >= nominal {
+                let free = lanes
+                    .get(&hit.layer)
+                    .and_then(|ats| ats.iter().copied().find(|&at| at > hit.at + 1e-6))
+                    .map_or(usize::MAX, |at| ((at - hit.at) * rate) as usize)
+                    .saturating_sub(ramp);
+                (gated + tail).min(free.max(gated))
+            } else {
+                gated
+            }
+        } else {
+            gated
+        };
         // A gate that ends before its sample does fades over the ramp past
         // the gate, so a slice followed by the next beat of the same audio
         // crossfades into it rather than dipping at the seam.

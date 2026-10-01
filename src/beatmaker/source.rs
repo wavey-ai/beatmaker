@@ -525,6 +525,10 @@ pub struct SourceHook {
     /// Empty without stems.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub voice_onsets: Vec<f64>,
+    /// Where each slice's voice lets go, as a fraction of the slice: past 1
+    /// when its last word runs over the beat. Empty in hooks from older hosts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub voice_releases: Vec<f64>,
 }
 
 /// Mono samples at any rate, reduced by the same stride as the sampler's.
@@ -589,6 +593,7 @@ pub fn hooks_audio(
                 vocals: hook.vocals,
                 rate: f64::from(sample_rate),
                 voice_onsets: hook.voice_onsets,
+                voice_releases: hook.voice_releases,
             })
             .collect(),
     )
@@ -618,6 +623,7 @@ pub fn hooks(samples: &[f32], sample_rate: f64, bpm: f64, beat_offset: f64) -> V
             vocals: hook.vocals,
             rate: sample_rate,
             voice_onsets: hook.voice_onsets,
+            voice_releases: hook.voice_releases,
         })
         .collect()
 }
@@ -638,6 +644,10 @@ pub struct SamplePad {
     /// The beat this pad holds in the record's hook, counted from its downbeat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slice: Option<usize>,
+    /// How far past its beat a slice runs, as a share of the beat: 1 when it
+    /// ends on the beat, more when its voice's last word runs over it.
+    #[serde(default = "unit", skip_serializing_if = "is_unit")]
+    pub release: f64,
     /// What the pad plays: the mix, or a stem when the host has stems.
     #[serde(default, skip_serializing_if = "is_mix")]
     pub source: Source,
@@ -645,6 +655,14 @@ pub struct SamplePad {
 
 fn is_mix(source: &Source) -> bool {
     *source == Source::Mix
+}
+
+fn unit() -> f64 {
+    1.0
+}
+
+fn is_unit(value: &f64) -> bool {
+    *value == 1.0
 }
 
 pub fn pads(
@@ -684,6 +702,7 @@ pub fn pads_audio(
                     score: hook.score,
                     vocals: hook.vocals.clone(),
                     voice_onsets: hook.voice_onsets.clone(),
+                    voice_releases: hook.voice_releases.clone(),
                 })
             }
             (_, Some(bpm)) => {
@@ -774,6 +793,7 @@ pub fn pads_audio(
                 score: step.score.three_step,
                 rung: step.rung,
                 slice: None,
+                release: 1.0,
                 source: Source::Mix,
             })
         })

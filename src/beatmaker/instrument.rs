@@ -65,6 +65,10 @@ pub(super) struct Hook {
     /// Where the voice starts in each slice, as a fraction of the slice.
     /// Empty without stems.
     pub voice_onsets: Vec<f64>,
+    /// Where each slice's voice lets go, as a fraction of the slice: 1 when
+    /// it is quiet at the beat, past 1 when its last word runs over the beat.
+    /// Empty in hooks from older hosts.
+    pub voice_releases: Vec<f64>,
 }
 
 /// Where a vocal first rises past a third of its loudest 5 ms in a span, as
@@ -81,6 +85,93 @@ fn voice_onset(vocals: &[f32], rate: f64) -> f64 {
         .position(|value| *value >= loudest / 3.0)
         .unwrap_or(0);
     (first * hop) as f64 / vocals.len().max(1) as f64
+}
+
+/// Where the voice of a slice lets go, as a fraction of the slice: 1 when it
+/// is quiet at the beat, past 1 when its last word runs over the beat into
+/// the next slice. A third of a beat bounds it, and so does the next
+/// slice's own first word.
+fn voice_release(
+    voice: &[f32],
+    from: usize,
+    end: usize,
+    next_end: usize,
+    next_onset: f64,
+    rate: f64,
+) -> f64 {
+    let hop = ((rate * 0.005) as usize).max(1);
+    let len = end.saturating_sub(from);
+    if len < hop * 8 || end > voice.len() {
+        return 1.0;
+    }
+    let levels = |from: usize, end: usize| voice[from..end].chunks(hop).map(level).collect::<Vec<f64>>();
+    let inside = levels(from, end);
+    let loudest = inside.iter().copied().fold(0.0_f64, f64::max);
+    if loudest <= 1e-6 {
+        return 1.0;
+    }
+    let floor = loudest / 4.0;
+    // Still singing at the beat: most of the last 40 ms stands above the floor.
+    if inside.iter().rev().take(8).filter(|value| **value >= floor).count() < 5 {
+        return 1.0;
+    }
+    let mut limit = next_end.min(voice.len()).min(end + len / 3);
+    // The next word is the next slice's: stop short of where it rises.
+    if next_onset > 0.08 {
+        let rises = end + (next_onset * next_end.saturating_sub(end) as f64) as usize;
+        limit = limit.min(rises.saturating_sub(hop * 2));
+    }
+    if limit <= end + hop {
+        return 1.0;
+    }
+    let after = levels(end, limit);
+    let (mut quiet, mut last) = (0, 0);
+    for (index, value) in after.iter().enumerate() {
+        if *value >= floor {
+            quiet = 0;
+            last = index + 1;
+        } else {
+            quiet += 1;
+            // 30 ms of quiet: the word has ended.
+            if quiet >= 6 {
+                break;
+            }
+        }
+    }
+    if last == 0 {
+        return 1.0;
+    }
+    // A short decay after the last voiced hop.
+    let frames = (last * hop + hop * 3).min(limit - end);
+    1.0 + frames as f64 / len as f64
+}
+
+/// Without stems, whatever still rings at the beat runs on to the next
+/// attack, unless an attack lands on the beat itself: then the slice ends
+/// there, as it did, rather than carrying the next hit.
+fn ring_release(signal: &[f32], onsets: &[usize], from: usize, end: usize, next_end: usize, rate: f64) -> f64 {
+    let hop = ((rate * 0.005) as usize).max(1);
+    let len = end.saturating_sub(from);
+    if len < hop * 8 || end > signal.len() {
+        return 1.0;
+    }
+    let mut hops: Vec<f64> = signal[from..end].chunks(hop).map(level).collect();
+    hops.sort_by(|a, b| a.total_cmp(b));
+    let median = hops[hops.len() / 2];
+    if median <= 1e-6 || level(&signal[end - hop * 8..end]) < median * 0.6 {
+        return 1.0;
+    }
+    let limit = next_end.min(signal.len()).min(end + len / 4);
+    let next = onsets
+        .iter()
+        .copied()
+        .filter(|&at| at + hop * 2 >= end && at < limit)
+        .min();
+    match next {
+        Some(at) if at <= end + hop * 6 => 1.0,
+        Some(at) => 1.0 + (at - end - hop) as f64 / len as f64,
+        None => 1.0 + (limit - end) as f64 / len as f64,
+    }
 }
 
 /// The analysis signals of a record, reduced to one rate: the mix, and the
@@ -317,12 +408,32 @@ fn find_hooks_inner(signals: Signals, rate: f64, clock: Clock) -> Option<Vec<Hoo
                     })
                     .collect()
             });
+            // A word that runs over the beat keeps its last syllable: each
+            // slice knows where its voice lets go.
+            let voice_releases = (0..HOOK_SLICES)
+                .map(|slice| {
+                    let (from, end) = (beats[slice], beats[slice + 1]);
+                    let next_end = beats.get(slice + 2).copied().unwrap_or(end + end.saturating_sub(from));
+                    match signals.vocals() {
+                        Some(voice) => voice_release(
+                            voice,
+                            from,
+                            end,
+                            next_end,
+                            voice_onsets.get(slice + 1).copied().unwrap_or(0.0),
+                            rate,
+                        ),
+                        None => ring_release(signal, &onsets, from, end, next_end, rate),
+                    }
+                })
+                .collect();
             Hook {
                 beats,
                 beat,
                 score: score_of(start),
                 vocals,
                 voice_onsets,
+                voice_releases,
             }
         })
         .filter(|hook: &Hook| hook.beats[HOOK_SLICES] < signal.len())
@@ -433,8 +544,12 @@ fn hook_pads(
     let mut pads = Vec::new();
     for slice in 0..HOOK_SLICES {
         let from = hook.beats[slice];
-        let end =
-            (hook.beats[slice + 1].max(from + (hook.beat * 0.5) as usize) + tail).min(signal.len());
+        let beat_end = hook.beats[slice + 1].max(from + (hook.beat * 0.5) as usize);
+        // The slice runs on to its voice's release, so a word that runs over
+        // the beat keeps its last syllable.
+        let release = hook.voice_releases.get(slice).copied().unwrap_or(1.0);
+        let release = if release.is_finite() { release.clamp(1.0, 1.5) } else { 1.0 };
+        let end = (from + ((beat_end - from) as f64 * release).round() as usize + tail).min(signal.len());
         if end <= from + (rate * 0.05) as usize {
             return Err("The hook runs past the end of the source.".into());
         }
@@ -462,6 +577,7 @@ fn hook_pads(
             score: 1.0,
             rung: 0.0,
             slice: Some(slice),
+            release,
             source: Source::Mix,
         });
     }
@@ -695,6 +811,7 @@ pub(super) fn build(
                 score: rank(candidate),
                 rung: 0.0,
                 slice: None,
+                release: 1.0,
                 source: if candidate.stem {
                     Source::Drums
                 } else {
@@ -712,4 +829,55 @@ pub(super) fn build(
         pad.index = index;
     }
     Ok(pads)
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+
+    /// A tone at half level from `from` to `until` in a quiet signal.
+    fn sung(len: usize, from: usize, until: usize) -> Vec<f32> {
+        (0..len)
+            .map(|at| if (from..until).contains(&at) { ((at as f32) * 0.3).sin() * 0.5 } else { 0.0 })
+            .collect()
+    }
+
+    #[test]
+    fn a_word_that_runs_over_the_beat_releases_past_it() {
+        let rate = 12000.0;
+        // Sung from 1000 to 7200: 1200 frames past the beat at 6000.
+        let voice = sung(12000, 1000, 7200);
+        let release = voice_release(&voice, 0, 6000, 12000, 0.0, rate);
+        let past = (release - 1.0) * 6000.0;
+        assert!((1150.0..=1450.0).contains(&past), "release ran {past} frames past the beat");
+    }
+
+    #[test]
+    fn a_word_that_ends_before_the_beat_does_not_release() {
+        let rate = 12000.0;
+        let voice = sung(12000, 1000, 5000);
+        assert_eq!(voice_release(&voice, 0, 6000, 12000, 0.0, rate), 1.0);
+    }
+
+    #[test]
+    fn the_next_slices_word_bounds_the_release() {
+        let rate = 12000.0;
+        // Sung right through; the next slice's word rises a quarter in.
+        let voice = sung(12000, 1000, 12000);
+        let release = voice_release(&voice, 0, 6000, 12000, 0.25, rate);
+        let past = (release - 1.0) * 6000.0;
+        assert!(past > 0.0 && past <= 1500.0, "release ran {past} frames past the beat");
+    }
+
+    #[test]
+    fn a_ring_stops_at_an_attack_on_the_beat() {
+        let rate = 12000.0;
+        let signal = sung(12000, 0, 12000);
+        // An attack lands 10 frames after the beat: the slice ends there.
+        assert_eq!(ring_release(&signal, &[6010], 0, 6000, 12000, rate), 1.0);
+        // No attack until 900 frames in: the ring runs to it.
+        let release = ring_release(&signal, &[6900], 0, 6000, 12000, rate);
+        let past = (release - 1.0) * 6000.0;
+        assert!((800.0..=900.0).contains(&past), "ring ran {past} frames past the beat");
+    }
 }
