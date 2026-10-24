@@ -106,3 +106,34 @@ the music-bus filter and duck, reverse hits, gaps, the tape stop, and
 applies bus compression and a soft knee, and limits every sample to
 -1 dBFS with a lookahead limiter. A 10 Hz high-pass removes DC. Every
 arranged programme has `master`; auditions and composer reels do not.
+
+## THREE NEEDLES in the Beatmaker
+
+The Beatmaker is a record composer. Its source is a record, and its effects
+come from the vinyl rack. THREE NEEDLES (vinyl scene 2) is the syncopation
+engine: two extra heads read the groove behind the needle at a fraction of a
+turn (`RUNGS`) and at twice it. `rung_amount` maps a rung to the engine's
+SPREAD amount.
+
+| SPREAD | Near head | Far head | On a loop of one turn per bar | Feel |
+| --- | --- | --- | --- | --- |
+| 1 | 1/16 turn | 1/8 turn | 16th and 8th | Tight roll |
+| 2 | 1/8 turn | 1/4 turn | 8th and quarter | Straight eighths, house |
+| 3 | 3/16 turn | 3/8 turn | Dotted 8th and dotted quarter | Dub delay |
+| 4 | 1/4 turn | 1/2 turn | Beat 1 and beat 2 | On the grid |
+| 5 | 1/3 turn | 2/3 turn | Quarter triplet, 3 against 4 | Jungle, footwork |
+| 6 | 3/8 turn | 3/4 turn | Dotted quarter and dotted half | Wide |
+
+Every pad plays with the heads out. A `Step` carries `needles` and `rung`.
+`steps_to_performance` emits a `VinylVfx` event with scene 2 and
+`rung_amount(step.rung)` when `needles` is true, and scene 0 when it is
+false. `BeatmakerAction::SetStepNeedles` sets `needles` on one step. The
+BITNEEDLE session turns needles on when the user picks a genre, and the deal
+writes `needles` and the genre's rung into each step. The pad engine bakes the
+scene, the amount, the preset and the deck mechanics into each pad at cut
+time. A rack change is a re-cut of the pad in the take worker.
+
+The console at `/beatmaker` shows none of these controls. The PADS room sheet
+in `player/pads.mjs` has pressure, the RPM ladder, the needle position, the
+needle group and the rack workbench. The pads-first console reuses that sheet
+with SPREAD, needles on or off, and Chop added. `TODO.md` holds the plan.
