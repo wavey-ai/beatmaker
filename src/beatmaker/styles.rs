@@ -237,6 +237,30 @@ impl<'a> Score<'a> {
         }
     }
 
+    /// Ensure `layer` hits at `at` without double-triggering an existing hit on
+    /// the same pad (which would stack a +6 dB spike on drop downbeats).
+    fn accent_or_strike(
+        &mut self,
+        layer: usize,
+        at: f64,
+        steps: f64,
+        velocity: f64,
+        source: Option<Source>,
+        send: f64,
+    ) {
+        let pad = self.pattern.layers[layer].pad;
+        if let Some(existing) = self
+            .hits
+            .iter_mut()
+            .find(|hit| hit.note.pad == pad && (hit.note.at - at).abs() < 1e-6)
+        {
+            existing.note.velocity = existing.note.velocity.max(velocity.clamp(0.01, 1.0));
+            existing.note.send = existing.note.send.max(send);
+            return;
+        }
+        self.strike(layer, at, steps, velocity, 1, source, send);
+    }
+
     /// Place one bar of the loop at `at`. `keep` scales a strike or drops it,
     /// and may give it a source.
     fn place(
@@ -548,7 +572,7 @@ fn chop(pattern: &Pattern, timeline: &Timeline, duration: f64, record: &Record) 
             });
         }
         for layer in [kick, snare].into_iter().flatten() {
-            score.strike(layer, from, 4.0, 1.0, 1, None, 0.0);
+            score.accent_or_strike(layer, from, 4.0, 1.0, None, 0.0);
         }
         fx.duck.push([from, to, 0.42]);
     }
@@ -769,7 +793,7 @@ fn mashup(pattern: &Pattern, timeline: &Timeline, duration: f64, record: &Record
             }
         }
         for layer in [kick, snare].into_iter().flatten() {
-            score.strike(layer, from, 4.0, 1.0, 1, None, 0.35);
+            score.accent_or_strike(layer, from, 4.0, 1.0, None, 0.35);
         }
         fx.duck.push([from, to, if stems { 0.3 } else { 0.42 }]);
     }
@@ -912,7 +936,7 @@ fn scratch(pattern: &Pattern, timeline: &Timeline, duration: f64, record: &Recor
             }
         }
         for layer in [kick, snare].into_iter().flatten() {
-            score.strike(layer, from, 4.0, 1.0, 1, None, 0.3);
+            score.accent_or_strike(layer, from, 4.0, 1.0, None, 0.3);
         }
         fx.duck.push([from, to, 0.35]);
     }

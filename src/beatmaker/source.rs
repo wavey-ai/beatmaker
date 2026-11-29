@@ -75,7 +75,12 @@ pub fn pad_signature(
     Ok(Some(signature))
 }
 
-fn mono(samples: &[i16], sample_rate: u32, channels: usize) -> Result<(Vec<f32>, f64), String> {
+fn mono_target(
+    samples: &[i16],
+    sample_rate: u32,
+    channels: usize,
+    target_rate: usize,
+) -> Result<(Vec<f32>, f64), String> {
     if !(8000..=192000).contains(&sample_rate)
         || !(1..=2).contains(&channels)
         || samples.len() < channels * 64
@@ -84,18 +89,35 @@ fn mono(samples: &[i16], sample_rate: u32, channels: usize) -> Result<(Vec<f32>,
     {
         return Err("Choose audio between two seconds and ten minutes.".into());
     }
-    let stride = (sample_rate as usize / 12000).max(1);
-    let signal = samples
-        .chunks_exact(stride * channels)
-        .map(|block| {
-            block
-                .iter()
-                .map(|value| f32::from(*value) / 32768.0)
-                .sum::<f32>()
-                / block.len() as f32
-        })
-        .collect();
-    Ok((signal, f64::from(sample_rate) / stride as f64))
+    let stride = (sample_rate as usize / target_rate.max(1)).max(1);
+    let reduced_rate = f64::from(sample_rate) / stride as f64;
+    let inv_scale = 1.0 / (32768.0 * channels as f64);
+    if stride == 1 {
+        let signal = samples
+            .chunks_exact(channels)
+            .map(|frame| {
+                let sum: f64 = frame.iter().map(|value| f64::from(*value)).sum();
+                (sum * inv_scale) as f32
+            })
+            .collect();
+        return Ok((signal, reduced_rate));
+    }
+    let mut lpf = super::stems::Butterworth2Lpf::new(f64::from(sample_rate), reduced_rate * 0.45);
+    let blocks = (samples.len() / channels) / stride;
+    let mut signal = Vec::with_capacity(blocks);
+    for block in samples.chunks_exact(stride * channels) {
+        let mut sum = 0.0_f64;
+        for frame in block.chunks_exact(channels) {
+            let mono = frame.iter().map(|value| f64::from(*value)).sum::<f64>() * inv_scale;
+            sum += lpf.process(mono);
+        }
+        signal.push((sum / stride as f64) as f32);
+    }
+    Ok((signal, reduced_rate))
+}
+
+fn mono(samples: &[i16], sample_rate: u32, channels: usize) -> Result<(Vec<f32>, f64), String> {
+    mono_target(samples, sample_rate, channels, 12000)
 }
 
 #[derive(Serialize)]
@@ -201,13 +223,32 @@ pub fn analyse_audio(audio: &Audio, sample_rate: u32, format: &str) -> Result<So
         fallback: tempo.fallback != 0,
     });
     let bpm = choice.bpm;
+    // Project the measured downbeat phase back to t = 0 using the unrounded
+    // detected tempo period first so rounding or octave-shifting `choice.bpm`
+    // does not introduce phase drift when `start` is far into the track.
+    let from_seconds = from as f64 / rate;
+    let raw_beat = if tempo.fallback == 0 && tempo.bpm.is_finite() && tempo.bpm > 0.0 {
+        60.0 / tempo.bpm
+    } else {
+        60.0 / bpm
+    };
+    let beat_offset = (from_seconds + tempo.beat_offset_seconds)
+        .rem_euclid(raw_beat)
+        .rem_euclid(60.0 / bpm);
     let profile = pattern::source_profile(&signal, rate);
     let genre = programme::choose_genre(bpm, &profile).to_string();
     let feels: Vec<String> = programme::promo_feels(bpm, tempo.bpm, &profile)
         .into_iter()
         .map(String::from)
         .collect();
-    let (envelope, fps) = needle_fit::onset_envelope(&signal, rate);
+    // Feed 22.05/24 kHz band-limited audio to `needle_fit::onset_envelope`
+    // rather than upsampling the 12 kHz analysis signal back to 22.05 kHz.
+    let (envelope, fps) = if sample_rate > 22_050 {
+        let (onset_signal, onset_rate) = mono_target(samples, sample_rate, channels, 22_050)?;
+        needle_fit::onset_envelope(&onset_signal, onset_rate)
+    } else {
+        needle_fit::onset_envelope(&signal, rate)
+    };
     let rung_fits = needle_fit::rung_fits(&envelope, fps, bpm, geometry.rpm);
     let document = transition_beatmaker(BeatmakerTransitionInput {
         document: BeatmakerDocument::new(bpm, geometry.rpm),
@@ -225,7 +266,7 @@ pub fn analyse_audio(audio: &Audio, sample_rate: u32, format: &str) -> Result<So
             audio: programme::Analysis {
                 duration,
                 bpm,
-                beat_offset: (start + tempo.beat_offset_seconds).rem_euclid(60.0 / bpm),
+                beat_offset,
                 energy_fps,
                 energy,
                 profile,
@@ -694,6 +735,20 @@ pub fn pads_audio(
     let stride = f64::from(sample_rate) / rate;
     if input.instrument {
         let to_signal = |frame: u64| ((frame as f64 / stride).round() as usize).min(signal.len());
+        let drums = audio
+            .has_stems()
+            .then(|| audio.mono(Source::Drums, sample_rate).0);
+        let needs_hook_search = !matches!(
+            &input.hook,
+            Some(hook) if hook.beats.len() == super::instrument::HOOK_SLICES + 1
+        ) && input.bpm.is_some();
+        let vocals = (audio.has_stems() && needs_hook_search)
+            .then(|| audio.mono(Source::Vocals, sample_rate).0);
+        let signals = Signals {
+            mix: &signal,
+            drums: drums.as_deref(),
+            vocals: vocals.as_deref(),
+        };
         let hook = match (&input.hook, input.bpm) {
             (Some(hook), _) if hook.beats.len() == super::instrument::HOOK_SLICES + 1 => {
                 Some(super::instrument::Hook {
@@ -710,7 +765,7 @@ pub fn pads_audio(
                     bpm,
                     beat_offset: input.beat_offset.unwrap_or(0.0),
                 };
-                let mut found = super::instrument::find_hooks(Signals::mix(&signal), rate, clock);
+                let mut found = super::instrument::find_hooks(signals, rate, clock);
                 (!found.is_empty()).then(|| {
                     let seat = input.variation as usize % found.len();
                     found.swap_remove(seat)
@@ -727,15 +782,8 @@ pub fn pads_audio(
             .map(|&[start, count]| (to_signal(start), to_signal(start.saturating_add(count))))
             .filter(|(from, end)| end > from)
             .collect();
-        let drums = audio
-            .has_stems()
-            .then(|| audio.mono(Source::Drums, sample_rate).0);
         let mut pads = super::instrument::build(
-            Signals {
-                mix: &signal,
-                drums: drums.as_deref(),
-                vocals: None,
-            },
+            signals,
             rate,
             sample_rate,
             frames,

@@ -60,6 +60,46 @@ pub struct Audio<'a> {
     stems: Option<&'a [i16]>,
 }
 
+/// Two-pole Butterworth low-pass filter used as an anti-aliasing pre-filter
+/// before decimating analysis signals so high-frequency content (e.g. >6 kHz
+/// cymbals) does not alias down into band energy ratios.
+pub(super) struct Butterworth2Lpf {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: f64,
+    z2: f64,
+}
+
+impl Butterworth2Lpf {
+    pub(super) fn new(sample_rate: f64, cutoff_hz: f64) -> Self {
+        let fc = cutoff_hz.clamp(20.0, sample_rate * 0.48);
+        let omega = std::f64::consts::TAU * fc / sample_rate;
+        let cos_w = omega.cos();
+        let alpha = omega.sin() / std::f64::consts::SQRT_2;
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: ((1.0 - cos_w) * 0.5) / a0,
+            b1: (1.0 - cos_w) / a0,
+            b2: ((1.0 - cos_w) * 0.5) / a0,
+            a1: (-2.0 * cos_w) / a0,
+            a2: (1.0 - alpha) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    #[inline]
+    pub(super) fn process(&mut self, x: f64) -> f64 {
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        y
+    }
+}
+
 impl<'a> Audio<'a> {
     pub fn new(mix: &'a [i16], channels: usize, stems: Option<&'a [i16]>) -> Result<Self, String> {
         if !(1..=2).contains(&channels) || mix.len() % channels != 0 {
@@ -105,20 +145,30 @@ impl<'a> Audio<'a> {
         }
     }
 
-    /// The source as mono at about 12 kHz, reduced as the sampler reduces the
-    /// mix, with the reduced rate.
+    /// The source as mono at about 12 kHz, band-limited before decimation so
+    /// high-frequency cymbals do not alias into lower bands, with the reduced rate.
     pub fn mono(&self, source: Source, sample_rate: u32) -> (Vec<f32>, f64) {
         let stride = (sample_rate as usize / 12000).max(1);
-        let signal = (0..self.frames / stride)
-            .map(|block| {
-                let mut sum = 0.0_f32;
-                for frame in block * stride..(block + 1) * stride {
-                    sum += self.sample(source, frame, 0) + self.sample(source, frame, 1);
-                }
-                sum / (stride * 2) as f32
-            })
-            .collect();
-        (signal, f64::from(sample_rate) / stride as f64)
+        let reduced_rate = f64::from(sample_rate) / stride as f64;
+        if stride == 1 {
+            let signal = (0..self.frames)
+                .map(|frame| (self.sample(source, frame, 0) + self.sample(source, frame, 1)) * 0.5)
+                .collect();
+            return (signal, reduced_rate);
+        }
+        let mut lpf = Butterworth2Lpf::new(f64::from(sample_rate), reduced_rate * 0.45);
+        let blocks = self.frames / stride;
+        let mut signal = Vec::with_capacity(blocks);
+        for block in 0..blocks {
+            let mut sum = 0.0_f64;
+            for frame in block * stride..(block + 1) * stride {
+                let mono =
+                    f64::from(self.sample(source, frame, 0) + self.sample(source, frame, 1)) * 0.5;
+                sum += lpf.process(mono);
+            }
+            signal.push((sum / stride as f64) as f32);
+        }
+        (signal, reduced_rate)
     }
 }
 
