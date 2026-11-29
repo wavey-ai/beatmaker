@@ -75,11 +75,10 @@ impl TempoEstimate {
 ///
 /// Working in the log domain makes the detector respond to *relative* change,
 /// so a quiet intro and a loud chorus contribute comparable onsets.
-fn onset_envelope(samples: &[f32], sample_rate: f64) -> Vec<f64> {
-    let limit = if sample_rate > 0.0 {
-        ((MAX_ANALYSIS_SECONDS * sample_rate) as usize).min(samples.len())
-    } else {
-        samples.len()
+fn onset_envelope(samples: &[f32], sample_rate: f64, max_seconds: Option<f64>) -> Vec<f64> {
+    let limit = match max_seconds {
+        Some(seconds) if sample_rate > 0.0 => ((seconds * sample_rate) as usize).min(samples.len()),
+        _ => samples.len(),
     };
     let usable = &samples[..limit];
     let hop_frames = hop_frames(sample_rate);
@@ -203,7 +202,7 @@ pub fn detect_tempo(
         MAX_DETECT_BPM
     };
 
-    let mut envelope = onset_envelope(samples, sample_rate);
+    let mut envelope = onset_envelope(samples, sample_rate, Some(MAX_ANALYSIS_SECONDS));
     if envelope.len() < MIN_HOPS {
         return TempoEstimate::fallback();
     }
@@ -218,12 +217,24 @@ pub fn detect_tempo(
         return TempoEstimate::fallback();
     }
 
-    let mut scores = vec![0.0; max_lag + 1];
-    let mut best_lag = min_lag;
+    // Widen the internal lag search by ±2 lags so genuine boundary tempos
+    // (e.g. 60 BPM or 200 BPM) resolve as interior peaks instead of hitting
+    // the edge guard and falling back to 120 BPM.
+    let search_min = min_lag.saturating_sub(2).max(1);
+    let search_max = (max_lag + 2).min(envelope.len() / 2);
+    if search_max <= search_min {
+        return TempoEstimate::fallback();
+    }
+
+    let mut raw_acf = vec![0.0; search_max + 1];
+    let mut scores = vec![0.0; search_max + 1];
+    let mut best_lag = search_min;
     let mut best_score = f64::NEG_INFINITY;
-    for lag in min_lag..=max_lag {
+    for lag in search_min..=search_max {
+        let acf = autocorrelation_at(&envelope, lag);
         let bpm = 60.0 / (lag as f64 * hop_seconds);
-        let score = autocorrelation_at(&envelope, lag) * octave_prior(bpm);
+        let score = acf * octave_prior(bpm);
+        raw_acf[lag] = acf;
         scores[lag] = score;
         if score > best_score {
             best_score = score;
@@ -234,11 +245,13 @@ pub fn detect_tempo(
         return TempoEstimate::fallback();
     }
 
-    // A winner on either edge is not a resolved peak: the real period may
-    // sit beyond the range we searched. In particular, this prevents noisy
-    // or unsuitable material from presenting the 200 BPM ceiling as if it
-    // were a measured tempo.
-    if best_lag == min_lag || best_lag == max_lag {
+    // A winner on either outer search edge — or outside the requested tempo
+    // bounds — is not a resolved peak inside [low, high].
+    if best_lag == search_min
+        || best_lag == search_max
+        || best_lag < min_lag
+        || best_lag > max_lag
+    {
         return TempoEstimate::fallback();
     }
 
@@ -247,12 +260,12 @@ pub fn detect_tempo(
     // Compare local correlation mass before accepting that slow octave.
     if 60.0 / (best_lag as f64 * hop_seconds) < 100.0 {
         let support = |lag: usize| -> f64 {
-            (lag.saturating_sub(1).max(min_lag)..=(lag + 1).min(max_lag))
-                .map(|at| (scores[at] / octave_prior(60.0 / (at as f64 * hop_seconds))).max(0.0))
+            (lag.saturating_sub(1).max(search_min)..=(lag + 1).min(search_max))
+                .map(|at| raw_acf[at].max(0.0))
                 .sum()
         };
         let centre = best_lag / 2;
-        let fast = (centre.saturating_sub(1).max(min_lag + 1)..=(centre + 2).min(max_lag - 1))
+        let fast = (centre.saturating_sub(1).max(min_lag)..=(centre + 2).min(max_lag))
             .max_by(|a, b| scores[*a].total_cmp(&scores[*b]));
         if let Some(fast) = fast {
             if scores[fast] > 0.0 && support(fast) >= support(best_lag) * 0.88 {
@@ -272,7 +285,9 @@ pub fn detect_tempo(
         0.0
     };
 
-    let refined_lag = refine_peak(&scores, best_lag).max(1.0);
+    // Refine on the unweighted autocorrelation so the octave prior's slope
+    // does not bias the sub-hop parabolic peak estimate.
+    let refined_lag = refine_peak(&raw_acf, best_lag).max(1.0);
     let bpm = 60.0 / (refined_lag * hop_seconds);
 
     // Envelope entry i is the rise *into* hop i + 1, so the pulse it marks sits
@@ -303,8 +318,8 @@ const ONSET_MIN_SPACING_SECONDS: f64 = 0.08;
 /// peak-picked instead: a local maximum standing above the envelope's mean
 /// by one standard deviation is a hit. The Chop Deck snaps its sector cuts
 /// to these, so both platforms must find the same marks. When more than
-/// `max_count` peaks qualify, the strongest survive. Material past the
-/// analysis window contributes no onsets.
+/// `max_count` peaks qualify, the strongest survive. The entire material is
+/// analysed so tracks longer than two minutes retain late onsets.
 pub fn detect_onsets(samples: &[f32], sample_rate: f64, max_count: usize) -> Vec<f64> {
     if !sample_rate.is_finite() || sample_rate <= 0.0 || max_count == 0 {
         return Vec::new();
@@ -313,7 +328,7 @@ pub fn detect_onsets(samples: &[f32], sample_rate: f64, max_count: usize) -> Vec
     if samples.len() < 2 * hop_frames {
         return Vec::new();
     }
-    let envelope = onset_envelope(samples, sample_rate);
+    let envelope = onset_envelope(samples, sample_rate, None);
     if envelope.len() < 3 {
         return Vec::new();
     }
@@ -479,9 +494,25 @@ mod tests {
 
     #[test]
     fn a_search_boundary_is_unavailable_instead_of_reporting_the_ceiling() {
-        let samples = click_track(200.0, 20.0, 48_000.0);
-        let estimate = detect_tempo(&samples, 48_000.0, 60.0, 200.0);
+        // A tempo genuinely past the ceiling lands outside the requested bounds
+        // and falls back rather than clamping onto the ceiling.
+        let samples = click_track(220.0, 20.0, 48_000.0);
+        let estimate = detect_tempo(&samples, 48_000.0, 120.0, 200.0);
         assert!(estimate.is_fallback());
+    }
+
+    #[test]
+    fn genuine_boundary_tempos_60_and_200_bpm_do_not_fall_back() {
+        for bpm in [60.0, 200.0] {
+            let samples = click_track(bpm, 20.0, 48_000.0);
+            let estimate = detect_tempo(&samples, 48_000.0, 60.0, 200.0);
+            assert!(!estimate.is_fallback(), "{bpm} BPM fell back");
+            assert!(
+                (estimate.bpm - bpm).abs() < 2.0,
+                "expected ~{bpm}, got {}",
+                estimate.bpm
+            );
+        }
     }
 
     #[test]

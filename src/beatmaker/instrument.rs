@@ -233,7 +233,7 @@ fn find_hooks_inner(signals: Signals, rate: f64, clock: Clock) -> Option<Vec<Hoo
     // The beat and its attacks come from the drums when the host has them;
     // a sung phrase is what makes a passage the record's hook.
     let grid = signals.grid();
-    let vocals = signals.vocals();
+    let voice_stem = signals.vocals();
     let bpm = clock.bpm;
     if !bpm.is_finite() || !(60.0..=200.0).contains(&bpm) {
         return None;
@@ -255,7 +255,7 @@ fn find_hooks_inner(signals: Signals, rate: f64, clock: Clock) -> Option<Vec<Hoo
         let chunk = &signal[from..end];
         let profile = pattern::source_profile(chunk, rate);
         let rms = level(chunk);
-        let voice = vocals.map_or(0.0, |vocals| level(&vocals[from..end]));
+        let voice = voice_stem.map_or(0.0, |vocals| level(&vocals[from..end]));
         features.push([
             rms,
             profile.low * rms,
@@ -330,7 +330,7 @@ fn find_hooks_inner(signals: Signals, rate: f64, clock: Clock) -> Option<Vec<Hoo
             } else {
                 0.6
             };
-            let score = if vocals.is_some() {
+            let score = if voice_stem.is_some() {
                 // A hook is sung: a passage with the voice in it, repeated.
                 let voice =
                     sung[start..start + HOOK_SLICES].iter().sum::<f64>() / HOOK_SLICES as f64;
@@ -377,20 +377,27 @@ fn find_hooks_inner(signals: Signals, rate: f64, clock: Clock) -> Option<Vec<Hoo
             // error in it drifts by the time a late chorus arrives.
             let (beat, downbeat) = local_grid(grid, rate, chosen, beat);
             // Each slice starts on its own grid beat, drawn to a real attack
-            // within 25 ms so it opens on its transient, not just before it.
+            // within 25 ms and refined toward the pre-transient zero crossing.
             let beats = (0..=HOOK_SLICES)
                 .map(|index| {
-                    let grid = (downbeat + index as f64 * beat).round() as usize;
-                    onsets
+                    let grid_at = (downbeat + index as f64 * beat).round() as usize;
+                    let snapped = onsets
                         .iter()
                         .copied()
-                        .filter(|onset| onset.abs_diff(grid) <= snap)
-                        .min_by_key(|onset| onset.abs_diff(grid))
-                        .unwrap_or(grid)
-                        .min(signal.len())
+                        .filter(|onset| onset.abs_diff(grid_at) <= snap)
+                        .min_by_key(|onset| onset.abs_diff(grid_at))
+                        .unwrap_or(grid_at)
+                        .min(signal.len());
+                    if snapped < signal.len() {
+                        let lo = grid_at.saturating_sub(snap);
+                        let hi = (grid_at + snap).min(signal.len());
+                        refine_chop_start(grid, snapped, rate, lo, hi)
+                    } else {
+                        snapped
+                    }
                 })
                 .collect::<Vec<usize>>();
-            let vocals = vocals.map_or_else(Vec::new, |vocals| {
+            let vocals = voice_stem.map_or_else(Vec::new, |vocals| {
                 beats
                     .windows(2)
                     .map(|pair| {
@@ -399,7 +406,7 @@ fn find_hooks_inner(signals: Signals, rate: f64, clock: Clock) -> Option<Vec<Hoo
                     })
                     .collect()
             });
-            let voice_onsets = signals.vocals().map_or_else(Vec::new, |voice| {
+            let voice_onsets = voice_stem.map_or_else(Vec::new, |voice| {
                 beats
                     .windows(2)
                     .map(|pair| {
@@ -413,8 +420,11 @@ fn find_hooks_inner(signals: Signals, rate: f64, clock: Clock) -> Option<Vec<Hoo
             let voice_releases = (0..HOOK_SLICES)
                 .map(|slice| {
                     let (from, end) = (beats[slice], beats[slice + 1]);
-                    let next_end = beats.get(slice + 2).copied().unwrap_or(end + end.saturating_sub(from));
-                    match signals.vocals() {
+                    let next_end = beats
+                        .get(slice + 2)
+                        .copied()
+                        .unwrap_or(end + end.saturating_sub(from));
+                    match voice_stem {
                         Some(voice) => voice_release(
                             voice,
                             from,
@@ -471,15 +481,98 @@ fn attack_envelope(signal: &[f32], rate: f64, low_band: bool) -> (Vec<f64>, usiz
     (envelope, hop)
 }
 
+/// Refine an onset chop start at ~1 ms resolution toward the pre-transient
+/// rise and nearest zero crossing so drum hits snap tightly without clicks or
+/// 5–10 ms of sloppy pre-delay. Always stays inside `[min_bound, max_bound)`.
+fn refine_chop_start(
+    signal: &[f32],
+    around: usize,
+    rate: f64,
+    min_bound: usize,
+    max_bound: usize,
+) -> usize {
+    let limit = max_bound.min(signal.len());
+    if limit <= min_bound + 2 || around >= limit {
+        return around.clamp(min_bound, limit.saturating_sub(1));
+    }
+    let ms = (rate * 0.001).round().max(1.0) as usize;
+    let lo = around.saturating_sub(ms * 10).max(min_bound);
+    let hi = (around + ms * 14).min(limit);
+    let hops = hi.saturating_sub(lo) / ms;
+    if hops < 2 {
+        return around.clamp(min_bound, limit.saturating_sub(1));
+    }
+    let mut energies = Vec::with_capacity(hops);
+    let mut peak_idx = 0usize;
+    let mut peak_rms = 0.0_f64;
+    for h in 0..hops {
+        let s = lo + h * ms;
+        let e = (s + ms).min(hi);
+        let rms = level(&signal[s..e]);
+        energies.push(rms);
+        if rms > peak_rms {
+            peak_rms = rms;
+            peak_idx = h;
+        }
+    }
+    if peak_rms <= 1e-6 {
+        return around.clamp(min_bound, limit.saturating_sub(1));
+    }
+    // Walk backward from the 1 ms transient peak to the pre-transient foot.
+    let threshold = peak_rms * 0.18;
+    let earliest = peak_idx.saturating_sub(8);
+    let mut rise_idx = peak_idx;
+    while rise_idx > earliest && energies[rise_idx - 1] >= threshold {
+        rise_idx -= 1;
+    }
+    let foot = lo + rise_idx * ms;
+    // Snap within ±1 ms of the transient foot to the nearest zero crossing.
+    let zc_lo = foot.saturating_sub(ms).max(min_bound);
+    let zc_hi = (foot + ms).min(limit.saturating_sub(1));
+    let mut best_zc: Option<(usize, usize)> = None;
+    for i in (zc_lo + 1)..=zc_hi {
+        let prev = signal[i - 1];
+        let curr = signal[i];
+        if (prev <= 0.0 && curr >= 0.0) || (prev >= 0.0 && curr <= 0.0) {
+            let pick = if prev.abs() < curr.abs() { i - 1 } else { i };
+            let dist = pick.abs_diff(foot);
+            if best_zc.is_none_or(|(_, d)| dist < d) {
+                best_zc = Some((pick, dist));
+            }
+        }
+    }
+    if let Some((pick, _)) = best_zc {
+        return pick;
+    }
+    (zc_lo..=zc_hi)
+        .min_by(|&a, &b| signal[a].abs().total_cmp(&signal[b].abs()))
+        .unwrap_or(foot)
+}
+
 /// Refit tempo (within 2 %) and beat phase over sixteen beats around a
 /// passage, then take the downbeat from the phase with the most low-band
 /// attack. Returns the beat length and the downbeat at or after `around`
 /// minus half a beat, in samples.
 fn local_grid(signal: &[f32], rate: f64, around: usize, beat: f64) -> (f64, f64) {
-    let (all, hop) = attack_envelope(signal, rate, false);
-    let (low, _) = attack_envelope(signal, rate, true);
-    let from = around.saturating_sub((beat * 4.0) as usize) / hop;
-    let to = ((around as f64 + beat * 12.0) as usize / hop).min(all.len());
+    let hop = (rate * 0.005).round().max(1.0) as usize;
+    let target_from = around.saturating_sub((beat * 4.0) as usize);
+    let target_to = ((around as f64 + beat * 12.0) as usize).min(signal.len());
+    let from_hop = target_from / hop;
+    let to_hop = target_to / hop;
+    if to_hop <= from_hop + 16 {
+        return (beat, around as f64);
+    }
+    // Slice to the ~20-beat window (with 100 ms pre-roll so the 150 Hz low-band
+    // filter settles) instead of scanning the entire track per hook candidate.
+    let preroll_hops = ((rate * 0.1) as usize / hop).max(2);
+    let slice_start_hop = from_hop.saturating_sub(preroll_hops);
+    let slice_start = slice_start_hop * hop;
+    let slice_end = ((to_hop + 2) * hop).min(signal.len());
+    let window = &signal[slice_start..slice_end];
+    let (all, _) = attack_envelope(window, rate, false);
+    let (low, _) = attack_envelope(window, rate, true);
+    let from = from_hop - slice_start_hop;
+    let to = (to_hop - slice_start_hop).min(all.len());
     if to <= from + 16 {
         return (beat, around as f64);
     }
@@ -524,7 +617,7 @@ fn local_grid(signal: &[f32], rate: f64, around: usize, beat: f64) -> (f64, f64)
             sum(*a).total_cmp(&sum(*b))
         })
         .unwrap_or(0);
-    let mut downbeat = start + phase as f64 * length;
+    let mut downbeat = slice_start as f64 + start + phase as f64 * length;
     while downbeat + length * 2.0 < around as f64 {
         downbeat += length * 4.0;
     }
@@ -653,10 +746,16 @@ pub(super) fn build(
         for role in (0..3).filter(|_| signature.peak >= 0.008 && signature.rms >= 0.001) {
             let signal = hits;
             let voice = &signature.voices[role];
-            let start = from + (voice.offset * (end - from) as f64).round() as usize;
-            if !inside(start) {
+            let raw_start = from + (voice.offset * (end - from) as f64).round() as usize;
+            if !inside(raw_start) {
                 continue;
             }
+            let (reg_lo, reg_hi) = regions
+                .iter()
+                .copied()
+                .find(|&(r_from, r_end)| raw_start >= r_from && raw_start < r_end)
+                .unwrap_or((0, signal.len()));
+            let start = refine_chop_start(signal, raw_start, rate, reg_lo, reg_hi);
             // A hook kit keeps more drum body; the fill voices carry the detail.
             let lengths = if hook.is_empty() {
                 [0.11_f64, 0.085, 0.05]
@@ -665,6 +764,9 @@ pub(super) fn build(
             };
             let maximum = lengths[role].min(voice.body_seconds);
             let mut stop = (start + (maximum * rate) as usize).min(signal.len());
+            if stop <= start + (rate * 0.015) as usize {
+                continue;
+            }
             // Keep the attack and trim its decay when it falls below a useful
             // body level. Continuous material simply uses the short maximum.
             let hop = (rate * 0.005).round() as usize;
@@ -699,22 +801,28 @@ pub(super) fn build(
         // Separate sample fragments have their own attack-to-attack bounds.
         // They can cross any number of record revolutions. Different spans
         // retain syllables, answers and longer musical statements.
+        let (chop_lo, chop_hi) = regions
+            .iter()
+            .copied()
+            .find(|&(r_from, r_end)| from >= r_from && from < r_end)
+            .unwrap_or((0, signal.len()));
+        let chop_from = refine_chop_start(signal, anchors[position], rate, chop_lo, chop_hi);
         let skip = [1, 2, 4, 8][position % 4];
         let stop = anchors.get(position + skip).copied().unwrap_or_else(|| {
-            (from + (rate * [0.35, 0.65, 1.1, 2.4][position % 4]) as usize).min(signal.len())
+            (chop_from + (rate * [0.35, 0.65, 1.1, 2.4][position % 4]) as usize).min(signal.len())
         });
         let stop = stop
-            .max(from + (rate * 0.18) as usize)
-            .min(from + (rate * 3.2) as usize)
+            .max(chop_from + (rate * 0.18) as usize)
+            .min(chop_from + (rate * 3.2) as usize)
             .min(signal.len());
-        if stop > from + (rate * 0.15) as usize {
-            let profile = pattern::source_profile(&signal[from..stop], rate);
+        if stop > chop_from + (rate * 0.15) as usize {
+            let profile = pattern::source_profile(&signal[chop_from..stop], rate);
             candidates.push(Candidate {
-                from,
+                from: chop_from,
                 end: stop,
                 role: 3,
                 profile,
-                level: level(&signal[from..stop]),
+                level: level(&signal[chop_from..stop]),
                 clean: 0.0,
                 stem: false,
             });

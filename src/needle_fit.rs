@@ -133,7 +133,10 @@ pub fn onset_envelope(samples: &[f32], sample_rate: f64) -> (Vec<f32>, f64) {
         .collect();
     let mut real = vec![0.0_f64; window];
     let mut imaginary = vec![0.0_f64; window];
-    let mut previous: Option<Vec<f64>> = None;
+    let bins = window / 2 + 1;
+    let mut current = vec![0.0_f64; bins];
+    let mut previous = vec![0.0_f64; bins];
+    let mut has_previous = false;
     let mut envelope = Vec::with_capacity(frames);
     for frame in 0..frames {
         let start = frame * hop;
@@ -142,21 +145,23 @@ pub fn onset_envelope(samples: &[f32], sample_rate: f64) -> (Vec<f32>, f64) {
             imaginary[index] = 0.0;
         }
         fft_in_place(&mut real, &mut imaginary);
-        let bins = window / 2 + 1;
-        let compressed: Vec<f64> = (0..bins)
-            .map(|bin| {
-                (1.0 + 50.0 * (real[bin] * real[bin] + imaginary[bin] * imaginary[bin]).sqrt()).ln()
-            })
-            .collect();
-        let flux = previous.as_ref().map_or(0.0, |last| {
-            compressed
+        for bin in 0..bins {
+            current[bin] =
+                (1.0 + 50.0 * (real[bin] * real[bin] + imaginary[bin] * imaginary[bin]).sqrt())
+                    .ln();
+        }
+        let flux = if has_previous {
+            current
                 .iter()
-                .zip(last.iter())
+                .zip(previous.iter())
                 .map(|(now, before)| (now - before).max(0.0))
                 .sum::<f64>()
-        });
+        } else {
+            0.0
+        };
         envelope.push(flux);
-        previous = Some(compressed);
+        std::mem::swap(&mut current, &mut previous);
+        has_previous = true;
     }
     standardise(&mut envelope);
     (
@@ -490,6 +495,155 @@ pub struct RingScore {
     pub onset_density: f64,
 }
 
+fn empty_ring_score(start_frame: u64) -> RingScore {
+    RingScore {
+        start_frame,
+        three_step: 0.0,
+        lock: 0.0,
+        flip: 0.0,
+        smear: 1.0,
+        onset_density: 0.0,
+    }
+}
+
+struct PreparedRingScore {
+    whole: Vec<f64>,
+    to_index: f64,
+    length: usize,
+    comb: Vec<f64>,
+    mass: f64,
+    near_offset: usize,
+    far_offset: usize,
+}
+
+impl PreparedRingScore {
+    fn new(
+        envelope: &[f32],
+        fps: f64,
+        sample_rate: f64,
+        frames_per_turn: f64,
+        rung: f64,
+    ) -> Option<Self> {
+        if envelope.is_empty()
+            || !fps.is_finite()
+            || fps <= 0.0
+            || !sample_rate.is_finite()
+            || sample_rate <= 0.0
+            || !frames_per_turn.is_finite()
+        {
+            return None;
+        }
+        let to_index = fps / sample_rate;
+        let length = (frames_per_turn * to_index).round() as usize;
+        if length < 4 || length > envelope.len() {
+            return None;
+        }
+        let whole = standardised(envelope);
+        let half_width = ((TOOTH_HALF_SECONDS * fps).round() as usize).max(1);
+        let mut comb = vec![0.0_f64; length];
+        let mut phase = 0.0;
+        let rung = if rung.is_finite() && rung > 0.0 {
+            rung
+        } else {
+            1.0 / 3.0
+        };
+        while phase < 1.0 - 1e-9 {
+            let centre = (phase * length as f64).round() as usize;
+            let from = centre.saturating_sub(half_width);
+            let to = (centre + half_width).min(length);
+            for tooth in comb.iter_mut().take(to).skip(from) {
+                *tooth = 1.0;
+            }
+            phase += rung;
+        }
+        let mass: f64 = comb.iter().sum::<f64>().max(1.0);
+        let near_offset = ((rung * length as f64).round() as usize) % length;
+        let far_offset = ((2.0 * rung * length as f64).round() as usize) % length;
+        Some(Self {
+            whole,
+            to_index,
+            length,
+            comb,
+            mass,
+            near_offset,
+            far_offset,
+        })
+    }
+
+    fn score(&self, start_frame: u64, turn: &mut Vec<f64>) -> RingScore {
+        let first = (start_frame as f64 * self.to_index).round() as usize;
+        if first + self.length > self.whole.len() {
+            return empty_ring_score(start_frame);
+        }
+        let slice = &self.whole[first..first + self.length];
+        let density =
+            slice.iter().filter(|value| **value > 1.0).count() as f64 / self.length as f64;
+        turn.clear();
+        turn.extend_from_slice(slice);
+        standardise(turn);
+        // The reference's own quantity — the standardised turn dotted with the
+        // comb over the comb's mass — bounded to the range a fit is read in. A
+        // turn whose whole energy sits inside the teeth runs past one (a ring
+        // read 1.18 in the room, under a lamp that only draws to one), and a
+        // proposal line that disagrees with its own lamp is worse than a
+        // saturated number. Clamped rather than cosine-normalised so the value
+        // stays the reference script's, which the AFTER DARK fixture holds.
+        let three_step = (turn
+            .iter()
+            .zip(self.comb.iter())
+            .map(|(a, b)| a * b)
+            .sum::<f64>()
+            / self.mass)
+            .clamp(-1.0, 1.0);
+        let length = self.length;
+        let near_offset = self.near_offset;
+        let far_offset = self.far_offset;
+        let mut near_idx = if near_offset == 0 {
+            0
+        } else {
+            length - near_offset
+        };
+        let mut far_idx = if far_offset == 0 {
+            0
+        } else {
+            length - far_offset
+        };
+        let mut lock_sum = 0.0_f64;
+        for &value in turn.iter() {
+            lock_sum += value * (turn[near_idx] * 0.58 + turn[far_idx] * 0.42);
+            near_idx += 1;
+            if near_idx == length {
+                near_idx = 0;
+            }
+            far_idx += 1;
+            if far_idx == length {
+                far_idx = 0;
+            }
+        }
+        let lock = lock_sum / length as f64;
+        let flip = three_step;
+        RingScore {
+            start_frame,
+            three_step,
+            lock,
+            flip,
+            smear: (1.0 - lock.max(flip)).max(0.0),
+            onset_density: density,
+        }
+    }
+}
+
+fn ring_score_prepared(
+    prepared: Option<&PreparedRingScore>,
+    start_frame: u64,
+    turn: &mut Vec<f64>,
+) -> RingScore {
+    match prepared {
+        Some(prepared) => prepared.score(start_frame, turn),
+        None => empty_ring_score(start_frame),
+    }
+}
+
 /// One ring, scored: the turn starting at `start_frame` (source frames),
 /// `frames_per_turn` long, against the comb of rung `rung` (teeth at every
 /// `rung` of the turn, each ±30 ms wide). `sample_rate` maps source frames
@@ -502,86 +656,9 @@ pub fn ring_score(
     rung: f64,
     start_frame: u64,
 ) -> RingScore {
-    let empty = RingScore {
-        start_frame,
-        three_step: 0.0,
-        lock: 0.0,
-        flip: 0.0,
-        smear: 1.0,
-        onset_density: 0.0,
-    };
-    if envelope.is_empty()
-        || !fps.is_finite()
-        || fps <= 0.0
-        || !sample_rate.is_finite()
-        || sample_rate <= 0.0
-    {
-        return empty;
-    }
-    let to_index = fps / sample_rate;
-    let first = (start_frame as f64 * to_index).round() as usize;
-    let length = (frames_per_turn * to_index).round() as usize;
-    if length < 4 || first + length > envelope.len() {
-        return empty;
-    }
-    let whole = standardised(envelope);
-    let loop_raw: Vec<f64> = whole[first..first + length].to_vec();
-    let density = loop_raw.iter().filter(|value| **value > 1.0).count() as f64 / length as f64;
-    let mut turn = loop_raw;
-    standardise(&mut turn);
-    let half_width = ((TOOTH_HALF_SECONDS * fps).round() as usize).max(1);
-    let mut comb = vec![0.0_f64; length];
-    let mut phase = 0.0;
-    let rung = if rung.is_finite() && rung > 0.0 {
-        rung
-    } else {
-        1.0 / 3.0
-    };
-    while phase < 1.0 - 1e-9 {
-        let centre = (phase * length as f64).round() as usize;
-        let from = centre.saturating_sub(half_width);
-        let to = (centre + half_width).min(length);
-        for tooth in comb.iter_mut().take(to).skip(from) {
-            *tooth = 1.0;
-        }
-        phase += rung;
-    }
-    let mass: f64 = comb.iter().sum::<f64>().max(1.0);
-    // The reference's own quantity — the standardised turn dotted with the
-    // comb over the comb's mass — bounded to the range a fit is read in. A
-    // turn whose whole energy sits inside the teeth runs past one (a ring
-    // read 1.18 in the room, under a lamp that only draws to one), and a
-    // proposal line that disagrees with its own lamp is worse than a
-    // saturated number. Clamped rather than cosine-normalised so the value
-    // stays the reference script's, which the AFTER DARK fixture holds.
-    let three_step = (turn
-        .iter()
-        .zip(comb.iter())
-        .map(|(a, b)| a * b)
-        .sum::<f64>()
-        / mass)
-        .clamp(-1.0, 1.0);
-    let shift = |by: f64| -> Vec<f64> {
-        let offset = ((by * length as f64).round() as usize) % length;
-        (0..length)
-            .map(|index| turn[(index + length - offset) % length])
-            .collect()
-    };
-    let near = shift(rung);
-    let far = shift(2.0 * rung);
-    let lock = (0..length)
-        .map(|index| turn[index] * (near[index] * 0.58 + far[index] * 0.42))
-        .sum::<f64>()
-        / length as f64;
-    let flip = three_step;
-    RingScore {
-        start_frame,
-        three_step,
-        lock,
-        flip,
-        smear: (1.0 - lock.max(flip)).max(0.0),
-        onset_density: density,
-    }
+    let prepared = PreparedRingScore::new(envelope, fps, sample_rate, frames_per_turn, rung);
+    let mut turn = Vec::with_capacity(prepared.as_ref().map_or(0, |p| p.length));
+    ring_score_prepared(prepared.as_ref(), start_frame, &mut turn)
 }
 
 /// `ring_score` at every `step_frames` from `from_frame` across
@@ -598,18 +675,18 @@ pub fn phase_scan(
     step_frames: u64,
 ) -> Vec<RingScore> {
     let step = step_frames.max(1);
-    let mut out = Vec::new();
+    let end = from_frame.saturating_add(span_frames);
+    let count = (span_frames / step).saturating_add(1) as usize;
+    let prepared = PreparedRingScore::new(envelope, fps, sample_rate, frames_per_turn, rung);
+    let mut turn = Vec::with_capacity(prepared.as_ref().map_or(0, |p| p.length));
+    let mut out = Vec::with_capacity(count);
     let mut at = from_frame;
-    while at <= from_frame + span_frames {
-        out.push(ring_score(
-            envelope,
-            fps,
-            sample_rate,
-            frames_per_turn,
-            rung,
-            at,
-        ));
-        at += step;
+    while at <= end {
+        out.push(ring_score_prepared(prepared.as_ref(), at, &mut turn));
+        match at.checked_add(step) {
+            Some(next) => at = next,
+            None => break,
+        }
     }
     out
 }

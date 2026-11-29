@@ -863,7 +863,23 @@ pub fn render(
     render_audio(&Audio::new(samples, channels, None)?, sample_rate, input)
 }
 
-/// One sample of `source` at a fractional frame, linearly interpolated.
+/// 4-point Hermite (Catmull-Rom) cubic interpolation between `y1` (t=0) and `y2` (t=1).
+#[inline]
+fn hermite4(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
+    let c0 = y1;
+    let c1 = 0.5 * (y2 - y0);
+    let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+    let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+    ((c3 * t + c2) * t + c1) * t + c0
+}
+
+/// Smooth S-curve ramp from 0 to 1 over `t` in `[0, 1]`.
+#[inline]
+fn half_cosine(t: f32) -> f32 {
+    0.5 - 0.5 * (std::f32::consts::PI * t.clamp(0.0, 1.0)).cos()
+}
+
+/// One sample of `source` at a fractional frame, 4-point Hermite cubic interpolated.
 #[inline]
 fn read(audio: &Audio, source: Source, position: f64, channel: usize) -> f32 {
     let at = position.floor();
@@ -875,9 +891,11 @@ fn read(audio: &Audio, source: Source, position: f64, channel: usize) -> f32 {
         return 0.0;
     }
     let fraction = (position - at as f64) as f32;
-    let a = audio.sample(source, at, channel);
-    let b = audio.sample(source, at + 1, channel);
-    a + (b - a) * fraction
+    let y0 = audio.sample(source, at.saturating_sub(1), channel);
+    let y1 = audio.sample(source, at, channel);
+    let y2 = audio.sample(source, at + 1, channel);
+    let y3 = audio.sample(source, (at + 2).min(audio.frames - 1), channel);
+    hermite4(y0, y1, y2, y3, fraction)
 }
 
 /// RMS of the 50 ms blocks of a stereo bus that are not silent.
@@ -931,8 +949,10 @@ pub fn render_audio(
     let length = (programme.duration * rate).ceil() as usize;
     let mut out = vec![0.0_f32; length * 2];
     let mut music = vec![0.0_f32; length * 2];
-    let mut vocal = vec![0.0_f32; length * 2];
-    let mut send = vec![0.0_f32; length * 2];
+    // Lazily allocate the vocal and reverb-send buses only when actually used.
+    let mut vocal: Vec<f32> = Vec::new();
+    let mut send: Vec<f32> = Vec::new();
+    let has_reverb = fx.reverb.is_some_and(|decay| decay.is_finite() && decay > 0.0);
     let wet_at = |seconds: f64| {
         let mut wet = bound(programme.chop_mix, 1.0, 0.0, 1.0);
         for cue in &programme.mix_cues {
@@ -978,6 +998,9 @@ pub fn render_audio(
         }
         let source = window.source.unwrap_or_default();
         let target = if source.is_vocal() {
+            if vocal.is_empty() {
+                vocal.resize(length * 2, 0.0);
+            }
             &mut vocal
         } else {
             &mut music
@@ -991,9 +1014,18 @@ pub fn render_audio(
         let from = bound(window.source_start, 0.0, -60.0, frames as f64 / rate) * rate;
         let count = ((window.duration * rate).floor() as usize).min(length.saturating_sub(first));
         for frame in 0..count {
-            let edge = (frame as f32 / ramp as f32)
-                .min((count - 1 - frame) as f32 / ramp as f32)
-                .min(1.0);
+            let fade_in = if frame < ramp {
+                half_cosine(frame as f32 / ramp as f32)
+            } else {
+                1.0
+            };
+            let rem = count - 1 - frame;
+            let fade_out = if rem < ramp {
+                half_cosine(rem as f32 / ramp as f32)
+            } else {
+                1.0
+            };
+            let edge = fade_in * fade_out;
             let position = from + frame as f64 * speed;
             for channel in 0..2 {
                 target[(first + frame) * 2 + channel] +=
@@ -1001,7 +1033,10 @@ pub fn render_audio(
             }
         }
     }
-    let ramp = (rate * 0.004).round().max(1.0) as usize;
+    // Split attack (0.5 ms half-cosine) from release (4 ms half-cosine) so
+    // drum kicks, snares and hats keep their full transient snap.
+    let attack_ramp = (rate * 0.0005).round().max(1.0) as usize;
+    let release_ramp = (rate * 0.004).round().max(1.0) as usize;
     // When each lane strikes next, so a slice's release runs only as far as
     // the lane is free.
     let mut lanes: std::collections::HashMap<usize, Vec<f64>> = std::collections::HashMap::new();
@@ -1027,6 +1062,9 @@ pub fn render_audio(
         }
         let source = hit.source.unwrap_or(pad.source);
         let target = if source.is_vocal() {
+            if vocal.is_empty() {
+                vocal.resize(length * 2, 0.0);
+            }
             &mut vocal
         } else if fx.music.contains(&hit.pad) {
             &mut music
@@ -1048,12 +1086,12 @@ pub fn render_audio(
         let gated = if release > 1.0 {
             let nominal = (pad.frame_count as f64 / release / speed).round() as usize;
             let tail = (pad.frame_count as f64 / speed) as usize - nominal;
-            if tail > 0 && gated + ramp * 2 >= nominal {
+            if tail > 0 && gated + release_ramp * 2 >= nominal {
                 let free = lanes
                     .get(&hit.layer)
                     .and_then(|ats| ats.iter().copied().find(|&at| at > hit.at + 1e-6))
                     .map_or(usize::MAX, |at| ((at - hit.at) * rate) as usize)
-                    .saturating_sub(ramp);
+                    .saturating_sub(release_ramp);
                 (gated + tail).min(free.max(gated))
             } else {
                 gated
@@ -1061,22 +1099,36 @@ pub fn render_audio(
         } else {
             gated
         };
-        // A gate that ends before its sample does fades over the ramp past
-        // the gate, so a slice followed by the next beat of the same audio
-        // crossfades into it rather than dipping at the seam.
-        let (body, count) = if gated + ramp <= available {
-            (gated, gated + ramp)
+        // A gate that ends before its sample does fades over the release ramp
+        // past the gate, so consecutive slices crossfade instead of dipping.
+        let (body, count) = if gated + release_ramp <= available {
+            (gated, gated + release_ramp)
         } else {
-            (available.saturating_sub(ramp), available)
+            (available.saturating_sub(release_ramp), available)
         };
         let count = count.min(length.saturating_sub(first));
         let gain = (bound(hit.gain, 0.0, 0.0, 1.0) * bound(hit.velocity, 0.0, 0.0, 1.0)) as f32;
-        let sent = bound(hit.send, 0.0, 0.0, 1.0) as f32;
+        let sent = if has_reverb {
+            bound(hit.send, 0.0, 0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        if sent > 0.0 && send.is_empty() {
+            send.resize(length * 2, 0.0);
+        }
         for frame in 0..count {
             let position = from as f64 + frame as f64 * speed;
-            let edge = (frame as f32 / ramp as f32)
-                .min(1.0 - (frame as f32 - body as f32).max(0.0) / ramp as f32)
-                .clamp(0.0, 1.0);
+            let attack = if frame < attack_ramp {
+                half_cosine(frame as f32 / attack_ramp as f32)
+            } else {
+                1.0
+            };
+            let release_env = if frame >= body {
+                half_cosine(1.0 - ((frame - body) as f32 / release_ramp as f32).min(1.0))
+            } else {
+                1.0
+            };
+            let edge = attack * release_env;
             let wet = wet_at((first + frame) as f64 / rate);
             for channel in 0..2 {
                 let value = read(audio, source, position, channel) * gain * wet * edge;
@@ -1100,28 +1152,43 @@ pub fn render_audio(
             music.iter_mut().for_each(|value| *value *= gain);
         }
     }
-    if let Some(balance) = fx.vocal_balance.filter(|db| db.is_finite()) {
-        let reference = active_level(&music, rate).max(beat_level);
-        let level = active_level(&vocal, rate);
-        if reference > 1e-6 && level > 1e-6 {
-            let gain = (10f64.powf(balance.clamp(-40.0, 20.0) / 20.0) * reference / level) as f32;
-            vocal.iter_mut().for_each(|value| *value *= gain);
+    if !vocal.is_empty() {
+        if let Some(balance) = fx.vocal_balance.filter(|db| db.is_finite()) {
+            let reference = active_level(&music, rate).max(beat_level);
+            let level = active_level(&vocal, rate);
+            if reference > 1e-6 && level > 1e-6 {
+                let gain =
+                    (10f64.powf(balance.clamp(-40.0, 20.0) / 20.0) * reference / level) as f32;
+                vocal.iter_mut().for_each(|value| *value *= gain);
+            }
         }
     }
     filter_bus(&mut music, rate, &fx.filter);
     duck_bus(&mut music, rate, &fx.duck, &fx.kicks);
-    vocal_duck(&mut music, &vocal, rate, &fx.vocal_duck);
-    filter_bus(&mut vocal, rate, &fx.vocal_filter);
-    if let Some(decay) = fx.reverb.filter(|decay| decay.is_finite() && *decay > 0.0) {
-        reverb(&mut send, rate, decay.clamp(0.2, 8.0));
-        for (value, wet) in out.iter_mut().zip(&send) {
-            *value += wet;
+    if !vocal.is_empty() {
+        vocal_duck(&mut music, &vocal, rate, &fx.vocal_duck);
+        filter_bus(&mut vocal, rate, &fx.vocal_filter);
+    }
+    if !send.is_empty() {
+        if let Some(decay) = fx.reverb.filter(|decay| decay.is_finite() && *decay > 0.0) {
+            reverb(&mut send, rate, decay.clamp(0.2, 8.0));
+            for (value, wet) in out.iter_mut().zip(&send) {
+                *value += wet;
+            }
         }
     }
-    for ((value, tune), voice) in out.iter_mut().zip(&music).zip(&vocal) {
-        *value += tune + voice;
+    if vocal.is_empty() {
+        for (value, tune) in out.iter_mut().zip(&music) {
+            *value += tune;
+        }
+    } else {
+        for ((value, tune), voice) in out.iter_mut().zip(&music).zip(&vocal) {
+            *value += tune + voice;
+        }
     }
-    // A riser swells as it runs backwards into its landing point.
+    // A riser swells as it runs backwards into its landing point, with a
+    // 2.5 ms cosine fade-out at the tip so it never clicks on the drop seam.
+    let riser_fade = (rate * 0.0025).round().max(1.0) as usize;
     for riser in &fx.reverse {
         let Some(pad) = find_pad(riser.pad) else {
             continue;
@@ -1137,10 +1204,16 @@ pub fn render_audio(
         let gain = bound(riser.gain, 0.0, 0.0, 1.0) as f32;
         for frame in 0..count {
             let swell = ((frame + 1) as f32 / count as f32).powi(2);
+            let rem = count - 1 - frame;
+            let tail_env = if rem < riser_fade {
+                half_cosine(rem as f32 / riser_fade as f32)
+            } else {
+                1.0
+            };
             let source = end - 1 - frame;
             for channel in 0..2 {
                 out[(first + frame) * 2 + channel] +=
-                    audio.sample(pad.source, source, channel) * gain * swell;
+                    audio.sample(pad.source, source, channel) * gain * swell * tail_env;
             }
         }
     }
@@ -1159,9 +1232,9 @@ pub fn render_audio(
         let lead = from.saturating_sub(gate_ramp as usize);
         for frame in lead..to {
             let level = if frame < from {
-                ((from - frame) as f64 / gate_ramp) as f32
+                half_cosine(((from - frame) as f64 / gate_ramp) as f32)
             } else if frame + gate_ramp as usize >= to {
-                1.0 - ((to - frame) as f64 / gate_ramp) as f32
+                half_cosine((1.0 - ((to - frame) as f64 / gate_ramp)) as f32)
             } else {
                 0.0
             };
@@ -1206,10 +1279,18 @@ pub fn render_audio(
     };
     let tail = (rate * 0.08).round().max(1.0) as usize;
     for (index, frame) in out.chunks_exact_mut(2).enumerate() {
-        let fade = gain
-            * (index as f32 / ramp as f32)
-                .min((length - 1 - index) as f32 / tail as f32)
-                .min(1.0);
+        let open = if index < attack_ramp {
+            half_cosine(index as f32 / attack_ramp as f32)
+        } else {
+            1.0
+        };
+        let rem = length - 1 - index;
+        let close = if rem < tail {
+            half_cosine(rem as f32 / tail as f32)
+        } else {
+            1.0
+        };
+        let fade = gain * open * close;
         for value in frame {
             *value *= fade;
         }
@@ -1217,115 +1298,209 @@ pub fn render_audio(
     Ok(out)
 }
 
-/// A resonant two-pole low-pass (a state-variable filter) swept between
-/// the cutoff points on an exponential path. 20 kHz and above is bypass.
+/// A resonant two-pole low-pass (Cytomic / Zavalishin TPT trapezoidal SVF)
+/// swept between the cutoff points on an exponential path. Unconditionally
+/// stable up to Nyquist and smoothly crossfaded to dry bypass with zero pop.
 fn filter_bus(bus: &mut [f32], rate: f64, points: &[[f64; 2]]) {
     if points.is_empty() {
         return;
     }
-    let cutoff = |seconds: f64| -> f64 {
-        let next = points.iter().position(|p| p[0] > seconds);
-        let hz = match next {
-            None => points.last().unwrap()[1],
-            Some(0) => points[0][1],
-            Some(index) => {
-                let (a, b) = (points[index - 1], points[index]);
-                let t = ((seconds - a[0]) / (b[0] - a[0]).max(1e-6)).clamp(0.0, 1.0);
-                (a[1].max(20.0).ln() * (1.0 - t) + b[1].max(20.0).ln() * t).exp()
-            }
-        };
-        if hz.is_finite() {
-            hz.clamp(40.0, 20_000.0)
-        } else {
-            20_000.0
-        }
-    };
-    let damping = 0.9; // A little resonance at the corner, which a sweep needs.
-    let mut state = [[0.0_f64; 2]; 2];
+    let mut sorted: Vec<[f64; 2]> = points
+        .iter()
+        .copied()
+        .filter(|p| p[0].is_finite() && p[1].is_finite())
+        .collect();
+    if sorted.is_empty() {
+        return;
+    }
+    sorted.sort_by(|a, b| a[0].total_cmp(&b[0]));
     let frames = bus.len() / 2;
-    let mut g = 0.0;
-    for frame in 0..frames {
-        if frame % 32 == 0 {
-            let hz = cutoff(frame as f64 / rate);
-            g = if hz >= 19_999.0 {
-                -1.0
-            } else {
-                2.0 * (std::f64::consts::PI * hz / rate).sin().min(0.99)
-            };
+    if frames == 0 {
+        return;
+    }
+    let open_start = (0.36 * rate).min(14_000.0);
+    let open_end = (0.46 * rate).min(19_500.0).max(open_start + 100.0);
+    let mut cursor = 0usize;
+    let target_cutoff = |seconds: f64, cursor: &mut usize| -> f64 {
+        while *cursor + 1 < sorted.len() && sorted[*cursor + 1][0] <= seconds {
+            *cursor += 1;
         }
+        let hz = if seconds <= sorted[0][0] {
+            sorted[0][1]
+        } else if *cursor + 1 >= sorted.len() {
+            sorted.last().unwrap()[1]
+        } else {
+            let (a, b) = (sorted[*cursor], sorted[*cursor + 1]);
+            let t = ((seconds - a[0]) / (b[0] - a[0]).max(1e-6)).clamp(0.0, 1.0);
+            (a[1].max(20.0).ln() * (1.0 - t) + b[1].max(20.0).ln() * t).exp()
+        };
+        hz.clamp(40.0, 20_000.0)
+    };
+    // Smooth log-cutoff with a 2 ms time constant so even instantaneous point
+    // jumps in automation never click.
+    let mut log_hz = target_cutoff(0.0, &mut cursor).ln();
+    let smooth_alpha = 1.0 - (-16.0 / (rate * 0.002)).exp();
+    let mut ic1 = [0.0_f64; 2];
+    let mut ic2 = [0.0_f64; 2];
+    let (mut a1, mut a2, mut a3, mut wet) = (0.0_f64, 0.0_f64, 0.0_f64, 1.0_f64);
+    for frame in 0..frames {
+        if frame % 16 == 0 {
+            let target = target_cutoff(frame as f64 / rate, &mut cursor).ln();
+            if frame == 0 {
+                log_hz = target;
+            } else {
+                log_hz += (target - log_hz) * smooth_alpha;
+            }
+            let hz = log_hz.exp();
+            let fc = hz.min(open_end);
+            let open_t = ((hz - open_start) / (open_end - open_start)).clamp(0.0, 1.0);
+            wet = 0.5 + 0.5 * (std::f64::consts::PI * open_t).cos();
+            // Subtle sweep resonance (Q ≈ 1.11) relaxing gently toward Butterworth
+            // near Nyquist so the sweep opens cleanly without harshness.
+            let k = 0.9 + (std::f64::consts::SQRT_2 - 0.9) * open_t;
+            let g = (std::f64::consts::PI * fc / rate).tan();
+            a1 = 1.0 / (1.0 + g * (g + k));
+            a2 = g * a1;
+            a3 = g * a2;
+        }
+        // Keep SVF states warm even when wet == 0 so re-closing the filter at a
+        // break or release never produces a transient pop.
         for channel in 0..2 {
-            let input = f64::from(bus[frame * 2 + channel]);
-            let [low, band] = &mut state[channel];
-            if g < 0.0 {
-                *low = input;
-                *band = 0.0;
-                continue;
-            }
-            // Two passes per sample keep the Chamberlin form stable near Nyquist.
-            for _ in 0..2 {
-                *low += g * 0.5 * *band;
-                let high = input - *low - damping * *band;
-                *band += g * 0.5 * high;
-            }
-            bus[frame * 2 + channel] = *low as f32;
+            let v0 = f64::from(bus[frame * 2 + channel]);
+            let v3 = v0 - ic2[channel];
+            let v1 = a1 * ic1[channel] + a2 * v3;
+            let v2 = ic2[channel] + a2 * ic1[channel] + a3 * v3;
+            ic1[channel] = 2.0 * v1 - ic1[channel];
+            ic2[channel] = 2.0 * v2 - ic2[channel];
+            bus[frame * 2 + channel] = (v0 + wet * (v2 - v0)) as f32;
         }
     }
 }
 
 /// Each kick pulls the music bus down by `depth` and lets it back up over a
-/// beat's worth of release: the pump that makes the drop breathe.
+/// beat's worth of release: the pump that makes the drop breathe. Uses
+/// monotonic cursors, a multiplicative decay recurrence, and smoothed span
+/// boundaries so there are no clicks or per-sample searches/exponentials.
 fn duck_bus(bus: &mut [f32], rate: f64, spans: &[[f64; 3]], kicks: &[f64]) {
     if spans.is_empty() || kicks.is_empty() {
         return;
     }
-    let attack = rate * 0.006;
-    let release = rate * 0.16;
-    for frame in 0..bus.len() / 2 {
-        let seconds = frame as f64 / rate;
-        let Some(span) = spans.iter().find(|s| seconds >= s[0] && seconds < s[1]) else {
-            continue;
-        };
-        let last = kicks.partition_point(|&kick| kick <= seconds);
-        let mut level = 1.0;
-        if last > 0 {
-            let since = (seconds - kicks[last - 1]) * rate;
-            let shape = if since < attack {
-                since / attack
-            } else {
-                (-(since - attack) / release).exp()
-            };
-            level -= span[2].clamp(0.0, 0.9) * shape;
+    let frames = bus.len() / 2;
+    let mut sorted_spans: Vec<(usize, usize, f64)> = spans
+        .iter()
+        .filter(|s| s[0].is_finite() && s[1].is_finite() && s[2].is_finite() && s[1] > s[0])
+        .map(|s| {
+            (
+                (s[0].max(0.0) * rate).round() as usize,
+                ((s[1].max(0.0) * rate).round() as usize).min(frames),
+                s[2].clamp(0.0, 0.9),
+            )
+        })
+        .filter(|(from, to, _)| to > from)
+        .collect();
+    if sorted_spans.is_empty() {
+        return;
+    }
+    sorted_spans.sort_by_key(|s| s.0);
+    let mut kick_frames: Vec<usize> = kicks
+        .iter()
+        .copied()
+        .filter(|k| k.is_finite() && *k >= 0.0)
+        .map(|k| (k * rate).round() as usize)
+        .collect();
+    if kick_frames.is_empty() {
+        return;
+    }
+    kick_frames.sort_unstable();
+    let attack_frames = (rate * 0.006).round().max(1.0) as usize;
+    let attack_step = 1.0 / attack_frames as f64;
+    let release_decay = (-1.0 / (rate * 0.16)).exp();
+    let depth_alpha = 1.0 - (-1.0 / (rate * 0.004)).exp();
+    let mut span_idx = 0usize;
+    let mut kick_idx = 0usize;
+    let mut attack_left = 0usize;
+    let mut shape = 0.0_f64;
+    let mut active_depth = 0.0_f64;
+    for frame in 0..frames {
+        while span_idx < sorted_spans.len() && frame >= sorted_spans[span_idx].1 {
+            span_idx += 1;
         }
-        let level = level as f32;
-        bus[frame * 2] *= level;
-        bus[frame * 2 + 1] *= level;
+        let target_depth = if span_idx < sorted_spans.len() && frame >= sorted_spans[span_idx].0 {
+            sorted_spans[span_idx].2
+        } else {
+            0.0
+        };
+        active_depth += (target_depth - active_depth) * depth_alpha;
+        while kick_idx < kick_frames.len() && kick_frames[kick_idx] <= frame {
+            attack_left = attack_frames;
+            kick_idx += 1;
+        }
+        if attack_left > 0 {
+            shape = (shape + attack_step).min(1.0);
+            attack_left -= 1;
+        } else {
+            shape *= release_decay;
+        }
+        if active_depth > 1e-6 && shape > 1e-6 {
+            let level = (1.0 - active_depth * shape) as f32;
+            bus[frame * 2] *= level;
+            bus[frame * 2 + 1] *= level;
+        }
     }
 }
 
 /// The vocals pull the music bus down by up to `depth` while they sound, with
-/// a fast attack and a phrase-length release, so the words stay in front.
+/// a fast attack, phrase-length release, and smoothed span boundaries.
 fn vocal_duck(bus: &mut [f32], vocals: &[f32], rate: f64, spans: &[[f64; 3]]) {
-    if spans.is_empty() {
+    if spans.is_empty() || vocals.is_empty() {
         return;
     }
     let reference = active_level(vocals, rate);
     if reference <= 1e-6 {
         return;
     }
+    let frames = bus.len() / 2;
+    let mut sorted_spans: Vec<(usize, usize, f64)> = spans
+        .iter()
+        .filter(|s| s[0].is_finite() && s[1].is_finite() && s[2].is_finite() && s[1] > s[0])
+        .map(|s| {
+            (
+                (s[0].max(0.0) * rate).round() as usize,
+                ((s[1].max(0.0) * rate).round() as usize).min(frames),
+                s[2].clamp(0.0, 0.9),
+            )
+        })
+        .filter(|(from, to, _)| to > from)
+        .collect();
+    if sorted_spans.is_empty() {
+        return;
+    }
+    sorted_spans.sort_by_key(|s| s.0);
     let attack = 1.0 - (-1.0 / (rate * 0.008)).exp();
     let release = 1.0 - (-1.0 / (rate * 0.22)).exp();
+    let depth_alpha = 1.0 - (-1.0 / (rate * 0.004)).exp();
+    let inv_ref = 1.0 / (reference * 2.0);
     let mut envelope = 0.0_f64;
-    for frame in 0..bus.len() / 2 {
+    let mut active_depth = 0.0_f64;
+    let mut span_idx = 0usize;
+    for frame in 0..frames {
         let level =
-            f64::from(vocals[frame * 2].abs().max(vocals[frame * 2 + 1].abs())) / (reference * 2.0);
+            f64::from(vocals[frame * 2].abs().max(vocals[frame * 2 + 1].abs())) * inv_ref;
         envelope += (level.min(1.0) - envelope) * if level > envelope { attack } else { release };
-        let seconds = frame as f64 / rate;
-        let Some(span) = spans.iter().find(|s| seconds >= s[0] && seconds < s[1]) else {
-            continue;
+        while span_idx < sorted_spans.len() && frame >= sorted_spans[span_idx].1 {
+            span_idx += 1;
+        }
+        let target_depth = if span_idx < sorted_spans.len() && frame >= sorted_spans[span_idx].0 {
+            sorted_spans[span_idx].2
+        } else {
+            0.0
         };
-        let gain = (1.0 - span[2].clamp(0.0, 0.9) * envelope) as f32;
-        bus[frame * 2] *= gain;
-        bus[frame * 2 + 1] *= gain;
+        active_depth += (target_depth - active_depth) * depth_alpha;
+        if active_depth > 1e-6 {
+            let gain = (1.0 - active_depth * envelope) as f32;
+            bus[frame * 2] *= gain;
+            bus[frame * 2 + 1] *= gain;
+        }
     }
 }
 
@@ -1387,55 +1562,106 @@ fn scratch_into(out: &mut [f32], audio: &Audio, rate: f64, scratch: &Scratch) {
     }
 }
 
-/// A plate-like reverb: eight damped comb filters into two all-passes per
-/// side, the right side's delays a little longer for width.
+/// A lush, sample-rate-invariant plate-like stereo reverb: 160 Hz HPF on the
+/// send to keep sub bass tight, eight damped comb filters into two all-passes
+/// per side with light L/R diffusion cross-coupling, written in-place.
 fn reverb(bus: &mut [f32], rate: f64, decay: f64) {
     const COMBS: [f64; 4] = [0.0297, 0.0371, 0.0411, 0.0437];
     const PASSES: [f64; 2] = [0.005, 0.0017];
     let frames = bus.len() / 2;
-    let mut wet = vec![0.0_f32; bus.len()];
-    for channel in 0..2 {
+    if frames == 0 {
+        return;
+    }
+    // Sample-rate-invariant high-frequency comb damping (~6.5 kHz warm plate).
+    let damp_hz = 6500.0_f64.min(rate * 0.42);
+    let damping = (-std::f64::consts::TAU * damp_hz / rate).exp() as f32;
+    // ~160 Hz 1-pole high-pass on the send so kicks/sub stay clean and punchy.
+    let hpf_pole = (-std::f64::consts::TAU * 160.0 / rate).exp() as f32;
+    let hpf_gain = 0.5 * (1.0 + hpf_pole);
+    let mut hpf_prev = [0.0_f32; 2];
+    let mut hpf_held = [0.0_f32; 2];
+
+    let mut lines: [Vec<(Vec<f32>, usize, f32, f32)>; 2] = std::array::from_fn(|channel| {
         let spread = 1.0 + channel as f64 * 0.023;
-        let mut lines: Vec<(Vec<f32>, usize, f32, f32)> = COMBS
+        COMBS
             .iter()
             .map(|seconds| {
                 let delay = ((seconds * spread * rate) as usize).max(1);
                 let feedback = 10f64.powf(-3.0 * seconds * spread / decay) as f32;
-                (vec![0.0; delay], 0, feedback, 0.0)
+                (vec![0.0_f32; delay], 0, feedback, 0.0_f32)
             })
-            .collect();
-        let mut passes: Vec<(Vec<f32>, usize)> = PASSES
+            .collect()
+    });
+    let mut passes: [Vec<(Vec<f32>, usize)>; 2] = std::array::from_fn(|channel| {
+        let spread = 1.0 + channel as f64 * 0.023;
+        PASSES
             .iter()
-            .map(|seconds| (vec![0.0; ((seconds * spread * rate) as usize).max(1)], 0))
-            .collect();
-        let damping = 0.28_f32;
-        for frame in 0..frames {
-            let input = bus[frame * 2 + channel];
+            .map(|seconds| (vec![0.0_f32; ((seconds * spread * rate) as usize).max(1)], 0))
+            .collect()
+    });
+
+    for frame in 0..frames {
+        let mut hp = [0.0_f32; 2];
+        for channel in 0..2 {
+            let x = bus[frame * 2 + channel];
+            let y = hpf_gain * (x - hpf_prev[channel]) + hpf_pole * hpf_held[channel];
+            hpf_prev[channel] = x;
+            hpf_held[channel] = y;
+            hp[channel] = y;
+        }
+        // Light L/R send cross-coupling for natural stereo bloom.
+        let comb_in = [
+            hp[0] * 0.88 + hp[1] * 0.12,
+            hp[1] * 0.88 + hp[0] * 0.12,
+        ];
+        let mut stage1 = [0.0_f32; 2];
+        for channel in 0..2 {
+            let input = comb_in[channel];
             let mut sum = 0.0_f32;
-            for (line, at, feedback, store) in &mut lines {
+            for (line, at, feedback, store) in &mut lines[channel] {
                 let output = line[*at];
                 *store = output * (1.0 - damping) + *store * damping;
                 line[*at] = input + *store * *feedback;
-                *at = (*at + 1) % line.len();
+                *at += 1;
+                if *at >= line.len() {
+                    *at = 0;
+                }
                 sum += output;
             }
-            let mut value = sum * 0.25;
-            for (line, at) in &mut passes {
-                let delayed = line[*at];
-                let output = delayed - value * 0.7;
-                line[*at] = value + delayed * 0.7;
-                *at = (*at + 1) % line.len();
-                value = output;
+            let value = sum * 0.25;
+            let (line, at) = &mut passes[channel][0];
+            let delayed = line[*at];
+            let output = delayed - value * 0.7;
+            line[*at] = value + delayed * 0.7;
+            *at += 1;
+            if *at >= line.len() {
+                *at = 0;
             }
-            wet[frame * 2 + channel] = value;
+            stage1[channel] = output;
+        }
+        // Light cross-coupled diffusion into the second all-pass stage.
+        let coupled = [
+            stage1[0] * 0.86 + stage1[1] * 0.14,
+            stage1[1] * 0.86 + stage1[0] * 0.14,
+        ];
+        for channel in 0..2 {
+            let value = coupled[channel];
+            let (line, at) = &mut passes[channel][1];
+            let delayed = line[*at];
+            let output = delayed - value * 0.7;
+            line[*at] = value + delayed * 0.7;
+            *at += 1;
+            if *at >= line.len() {
+                *at = 0;
+            }
+            bus[frame * 2 + channel] = output;
         }
     }
-    bus.copy_from_slice(&wet);
 }
 
 /// The mix slows to a halt, as a turntable does when its motor is cut:
 /// playback speed falls from one to zero across the span, and the pitch
-/// falls with it.
+/// falls with it, using 4-point Hermite cubic interpolation.
 fn tape_stop(out: &mut [f32], rate: f64, from: f64, to: f64) {
     if !from.is_finite() || !to.is_finite() || to <= from || from < 0.0 {
         return;
@@ -1443,7 +1669,11 @@ fn tape_stop(out: &mut [f32], rate: f64, from: f64, to: f64) {
     let frames = out.len() / 2;
     let start = ((from * rate) as usize).min(frames);
     let end = ((to * rate) as usize).min(frames);
-    let span = (end - start).max(1) as f64;
+    let span_frames = end.saturating_sub(start);
+    if span_frames < 2 {
+        return;
+    }
+    let span = span_frames as f64;
     let source: Vec<f32> = out[start * 2..end * 2].to_vec();
     let mut position = 0.0_f64;
     for frame in start..end {
@@ -1453,69 +1683,300 @@ fn tape_stop(out: &mut [f32], rate: f64, from: f64, to: f64) {
         let fraction = (position - at as f64) as f32;
         let fade = (1.0 - progress.powi(3)) as f32;
         for channel in 0..2 {
-            let a = source.get(at * 2 + channel).copied().unwrap_or(0.0);
-            let b = source.get((at + 1) * 2 + channel).copied().unwrap_or(0.0);
-            out[frame * 2 + channel] = (a + (b - a) * fraction) * fade;
+            let sample = if at + 1 >= span_frames {
+                0.0
+            } else {
+                let y0 = source[at.saturating_sub(1) * 2 + channel];
+                let y1 = source[at * 2 + channel];
+                let y2 = source[(at + 1) * 2 + channel];
+                let y3 = source[(at + 2).min(span_frames - 1) * 2 + channel];
+                hermite4(y0, y1, y2, y3, fraction)
+            };
+            out[frame * 2 + channel] = sample * fade;
         }
         position += speed;
     }
 }
 
-/// Loudness, glue and a ceiling for a clip heard next to other clips.
-/// The level is set from the loud passages, a slow bus compressor holds
-/// the mix together, a soft knee rounds the peaks, and a lookahead limiter
-/// keeps every sample under -1 dBFS without a gain step.
+#[derive(Clone, Copy)]
+struct Biquad {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: [f64; 2],
+    z2: [f64; 2],
+}
+
+impl Biquad {
+    fn new(b0: f64, b1: f64, b2: f64, a1: f64, a2: f64) -> Self {
+        Self {
+            b0,
+            b1,
+            b2,
+            a1,
+            a2,
+            z1: [0.0; 2],
+            z2: [0.0; 2],
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, channel: usize, x: f64) -> f64 {
+        let y = self.b0 * x + self.z1[channel];
+        self.z1[channel] = self.b1 * x - self.a1 * y + self.z2[channel];
+        self.z2[channel] = self.b2 * x - self.a2 * y;
+        y
+    }
+}
+
+/// ITU-R BS.1770 2-stage K-weighted loudness energy (70th percentile of
+/// active 400 ms blocks), so sub-heavy tracks level naturally by perceived
+/// loudness rather than unweighted sub energy.
+fn k_weighted_loud_energy(out: &[f32], rate: f64) -> Option<f64> {
+    let frames = out.len() / 2;
+    if frames == 0 {
+        return None;
+    }
+    // Stage 1: Acoustic head model high-shelf (+4 dB @ 1681.97 Hz)
+    let f_shelf = 1681.974450955533_f64.min(rate * 0.45);
+    let q_shelf = 0.7071752369554196_f64;
+    let vh = 10f64.powf(3.999843853973347 / 20.0);
+    let vb = vh.powf(0.4996667741545416);
+    let ks = (std::f64::consts::PI * f_shelf / rate).tan();
+    let a0s = 1.0 + ks / q_shelf + ks * ks;
+    let mut shelf = Biquad::new(
+        (vh + vb * ks / q_shelf + ks * ks) / a0s,
+        2.0 * (ks * ks - vh) / a0s,
+        (vh - vb * ks / q_shelf + ks * ks) / a0s,
+        2.0 * (ks * ks - 1.0) / a0s,
+        (1.0 - ks / q_shelf + ks * ks) / a0s,
+    );
+    // Stage 2: RLB high-pass filter (38.14 Hz)
+    let f_hp = 38.13547087602444_f64.min(rate * 0.45);
+    let q_hp = 0.5003270373238773_f64;
+    let kh = (std::f64::consts::PI * f_hp / rate).tan();
+    let a0h = 1.0 + kh / q_hp + kh * kh;
+    let mut hpf = Biquad::new(
+        1.0 / a0h,
+        -2.0 / a0h,
+        1.0 / a0h,
+        2.0 * (kh * kh - 1.0) / a0h,
+        (1.0 - kh / q_hp + kh * kh) / a0h,
+    );
+    let block = ((rate * 0.4) as usize).max(1);
+    let mut levels = Vec::with_capacity(frames.div_ceil(block));
+    let mut block_sum = 0.0_f64;
+    let mut block_count = 0usize;
+    for frame in 0..frames {
+        let l = hpf.process(0, shelf.process(0, f64::from(out[frame * 2])));
+        let r = hpf.process(1, shelf.process(1, f64::from(out[frame * 2 + 1])));
+        block_sum += l * l + r * r;
+        block_count += 1;
+        if block_count == block || frame + 1 == frames {
+            let energy = block_sum / block_count as f64;
+            if energy > 1e-7 {
+                levels.push(energy);
+            }
+            block_sum = 0.0;
+            block_count = 0;
+        }
+    }
+    if levels.is_empty() {
+        return None;
+    }
+    levels.sort_by(f64::total_cmp);
+    Some(levels[levels.len() * 7 / 10])
+}
+
+/// 15-tap Blackman-windowed symmetric half-band FIR odd taps (indices ±1, ±3, ±5, ±7),
+/// normalised so `2 * sum(taps) == 0.5` for exact unity DC gain with centre tap 0.5.
+fn halfband_taps() -> [f32; 4] {
+    let mut raw = [0.0_f64; 4];
+    let mut sum = 0.0_f64;
+    for (i, &n) in [1_i32, 3, 5, 7].iter().enumerate() {
+        let nf = f64::from(n);
+        let sinc = if i % 2 == 0 { 1.0 } else { -1.0 } / (std::f64::consts::PI * nf);
+        let w = 0.42
+            + 0.5 * (std::f64::consts::PI * nf / 8.0).cos()
+            + 0.08 * (2.0 * std::f64::consts::PI * nf / 8.0).cos();
+        raw[i] = sinc * w;
+        sum += raw[i];
+    }
+    let scale = 0.25 / sum;
+    [
+        (raw[0] * scale) as f32,
+        (raw[1] * scale) as f32,
+        (raw[2] * scale) as f32,
+        (raw[3] * scale) as f32,
+    ]
+}
+
+/// Apply `soft_clip` at 2× oversampling with a zero-phase half-band FIR filter
+/// so nonlinear saturation harmonics do not alias back into the audio band.
+fn soft_clip_oversampled_2x(out: &mut [f32]) {
+    let frames = out.len() / 2;
+    if frames == 0 {
+        return;
+    }
+    const BLOCK: usize = 4096;
+    const HALO: usize = 8;
+    let c = halfband_taps();
+    let mut src = vec![0.0_f32; BLOCK + HALO * 2];
+    let mut even = vec![0.0_f32; BLOCK + HALO * 2];
+    let mut odd = vec![0.0_f32; BLOCK + HALO * 2];
+    for channel in 0..2 {
+        let mut prev_halo = [0.0_f32; HALO];
+        let mut start = 0usize;
+        while start < frames {
+            let count = (frames - start).min(BLOCK);
+            let total = count + HALO * 2;
+            src[..HALO].copy_from_slice(&prev_halo);
+            for i in 0..count {
+                src[HALO + i] = out[(start + i) * 2 + channel];
+            }
+            for i in 0..HALO {
+                let idx = start + count + i;
+                src[HALO + count + i] = if idx < frames {
+                    out[idx * 2 + channel]
+                } else {
+                    0.0
+                };
+            }
+            // Save pre-clip trailing halo for the next block before writing back.
+            for i in 0..HALO {
+                prev_halo[i] = src[count + i];
+            }
+            // Fast path: if every sample in the block + halo is well below the
+            // 0.7 soft-clip knee (accounting for ~1.28x half-band overshoot),
+            // `soft_clip` is the exact identity function on all 2x samples.
+            let block_peak = src[..total]
+                .iter()
+                .fold(0.0_f32, |peak, &v| peak.max(v.abs()));
+            if block_peak <= 0.54 {
+                start += count;
+                continue;
+            }
+            // Upsample 2× and apply soft_clip at even (n) and odd (n + 0.5) sites.
+            // Downsampling only reads even[HALO..HALO+count] and
+            // odd[HALO-4..HALO+count+3], where n - 3 >= 1 and n + 4 < total.
+            for n in HALO..(HALO + count) {
+                even[n] = soft_clip(src[n]);
+            }
+            for n in (HALO - 4)..(HALO + count + 3) {
+                let interp = 2.0
+                    * (c[0] * (src[n] + src[n + 1])
+                        + c[1] * (src[n - 1] + src[n + 2])
+                        + c[2] * (src[n - 2] + src[n + 3])
+                        + c[3] * (src[n - 3] + src[n + 4]));
+                odd[n] = soft_clip(interp);
+            }
+            // Downsample 2× back to base rate with exact zero-phase alignment.
+            for i in 0..count {
+                let n = HALO + i;
+                let y = 0.5 * even[n]
+                    + c[0] * (odd[n - 1] + odd[n])
+                    + c[1] * (odd[n - 2] + odd[n + 1])
+                    + c[2] * (odd[n - 3] + odd[n + 2])
+                    + c[3] * (odd[n - 4] + odd[n + 3]);
+                out[(start + i) * 2 + channel] = y;
+            }
+            start += count;
+        }
+    }
+}
+
+/// Loudness, glue and a true-peak ceiling for a clip heard next to other clips.
+/// K-weighted LUFS (ITU-R BS.1770) sets the level, a soft-knee RMS bus
+/// compressor glues the mix while preserving drum punch, 2× oversampled soft
+/// saturation rounds peaks without aliasing, and a 4-tap true-peak lookahead
+/// limiter holds every sample and inter-sample peak under -1 dBTP.
 fn master(out: &mut [f32], rate: f64) {
     let frames = out.len() / 2;
     if frames == 0 {
         return;
     }
-    let block = ((rate * 0.4) as usize).max(1);
-    let mut levels: Vec<f64> = out
-        .chunks(block * 2)
-        .map(|chunk| chunk.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / chunk.len() as f64)
-        .filter(|energy| *energy > 1e-7)
-        .collect();
-    if levels.is_empty() {
+    let Some(loud_energy) = k_weighted_loud_energy(out, rate) else {
         return;
-    }
-    levels.sort_by(f64::total_cmp);
-    // The upper passages set the level, so a quiet intro cannot drive it up.
-    let loud = levels[levels.len() * 7 / 10].sqrt();
-    let target = 0.3; // About -10.5 dBFS RMS before the compressor and limiter.
-    let pre = (target / loud.max(1e-6)).clamp(0.25, 16.0) as f32;
-    let threshold = 0.25_f64;
-    let ratio = 2.5;
-    let attack = (-1.0 / (rate * 0.008)).exp();
-    let release = (-1.0 / (rate * 0.18)).exp();
-    let mut detector = 0.0_f64;
+    };
+    // Target -9.5 LUFS (BS.1770 energy before glue compression & makeup).
+    let target_energy = 10f64.powf((-9.5 + 0.691) / 10.0);
+    let pre = (target_energy / loud_energy.max(1e-12))
+        .sqrt()
+        .clamp(0.25, 16.0) as f32;
+    // Soft-knee RMS bus compressor: slower attack preserves kick/snare snap.
+    let threshold_db = -12.0_f64;
+    let knee_db = 6.0_f64;
+    let half_knee = knee_db * 0.5;
+    let ratio = 2.5_f64;
+    let slope = 1.0 - 1.0 / ratio;
+    let attack = (-1.0 / (rate * 0.012)).exp();
+    let release = (-1.0 / (rate * 0.16)).exp();
+    let makeup = 1.22_f32;
+    let mut power_env = 0.0_f64;
     for frame in 0..frames {
         let (l, r) = (out[frame * 2] * pre, out[frame * 2 + 1] * pre);
-        let level = f64::from(l.abs().max(r.abs()));
-        let coefficient = if level > detector { attack } else { release };
-        detector = level + coefficient * (detector - level);
-        let gain = if detector > threshold {
-            (threshold * (detector / threshold).powf(1.0 / ratio) / detector) as f32
+        let power = 0.5 * (f64::from(l) * f64::from(l) + f64::from(r) * f64::from(r));
+        let coeff = if power > power_env { attack } else { release };
+        power_env = power + coeff * (power_env - power);
+        let rms = power_env.sqrt();
+        let gain = if rms > 1e-6 {
+            let db = 20.0 * rms.log10();
+            let over = db - threshold_db;
+            let gr_db = if over <= -half_knee {
+                0.0
+            } else if over < half_knee {
+                let x = over + half_knee;
+                slope * (x * x) / (2.0 * knee_db)
+            } else {
+                slope * over
+            };
+            10f64.powf(-gr_db / 20.0) as f32
         } else {
             1.0
         };
-        // A fixed make-up gain restores the level the compressor takes near the threshold.
-        let makeup = 1.18_f32;
-        out[frame * 2] = soft_clip(l * gain * makeup);
-        out[frame * 2 + 1] = soft_clip(r * gain * makeup);
+        let scale = gain * makeup;
+        out[frame * 2] = l * scale;
+        out[frame * 2 + 1] = r * scale;
     }
-    let ceiling = 0.891_f32; // -1 dBFS
+    soft_clip_oversampled_2x(out);
+    // 4-tap true-peak lookahead limiter (-1 dBTP ceiling).
+    let ceiling = 0.891_f32;
+    // Maximum Lebesgue constant of 4-point Hermite cubic on [0, 1] is 1.25,
+    // so if all 4 surrounding taps are <= ceiling / 1.25, no inter-sample peak
+    // can exceed `ceiling`.
+    let isp_guard = ceiling * 0.79;
     let lookahead = ((rate * 0.004) as usize).max(1);
-    let mut needed: Vec<f32> = (0..frames)
-        .map(|frame| {
-            let peak = out[frame * 2].abs().max(out[frame * 2 + 1].abs());
-            if peak > ceiling {
-                ceiling / peak
-            } else {
-                1.0
+    let mut needed = vec![1.0_f32; frames];
+    for frame in 0..frames {
+        let mut tp = out[frame * 2].abs().max(out[frame * 2 + 1].abs());
+        if frame + 1 < frames {
+            let i0 = frame.saturating_sub(1) * 2;
+            let i1 = frame * 2;
+            let i2 = (frame + 1) * 2;
+            let i3 = (frame + 2).min(frames - 1) * 2;
+            for ch in 0..2 {
+                let (y0, y1, y2, y3) = (out[i0 + ch], out[i1 + ch], out[i2 + ch], out[i3 + ch]);
+                if y0.abs().max(y1.abs()).max(y2.abs()).max(y3.abs()) > isp_guard {
+                    tp = tp
+                        .max(hermite4(y0, y1, y2, y3, 0.25).abs())
+                        .max(hermite4(y0, y1, y2, y3, 0.5).abs())
+                        .max(hermite4(y0, y1, y2, y3, 0.75).abs());
+                }
             }
-        })
-        .collect();
+        }
+        if tp > ceiling {
+            let req = ceiling / tp;
+            needed[frame] = needed[frame].min(req);
+            if frame + 1 < frames {
+                needed[frame + 1] = needed[frame + 1].min(req);
+            }
+            if frame + 2 < frames {
+                needed[frame + 2] = needed[frame + 2].min(req);
+            }
+        }
+    }
     // Hold the lowest gain over the lookahead, then approach it linearly
     // from ahead of the peak, then recover over the release.
     let mut window = std::collections::VecDeque::<usize>::new();
@@ -1548,7 +2009,6 @@ fn master(out: &mut [f32], rate: f64) {
         } else {
             gain + (held[frame] - gain) * recover
         };
-        needed[frame] = gain;
         out[frame * 2] *= gain;
         out[frame * 2 + 1] *= gain;
     }
