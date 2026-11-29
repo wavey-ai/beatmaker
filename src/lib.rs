@@ -8,9 +8,15 @@ pub mod beat_composer;
 pub mod beat_pattern;
 pub mod beatmaker;
 pub mod needle_fit;
+pub mod psychoacoustics;
 pub mod scratch_performance_schema;
 pub mod tempo_detect;
 
+pub use psychoacoustics::{
+    analyze_groove_pocket, analyze_harmony, analyze_pad_acoustics, balance_kit, harmonic_fit,
+    perceptual_attack_offset, GroovePocket, HarmonicFit, HarmonyProfile, KitBalance, MaskingClash,
+    PadAcoustics, PadBalance, PerceptualAttack, PitchLayout, PitchPad, SpectralBands,
+};
 pub use tempo_detect::{detect_onsets, detect_tempo, TempoEstimate};
 
 /// Peak-per-bucket waveform used by Beatmaker's bounded source views.

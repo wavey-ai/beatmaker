@@ -134,6 +134,10 @@ pub struct SourceAnalysis {
     pub feels: Vec<String>,
     pub geometry: Geometry,
     pub waveform: Vec<f32>,
+    /// Psychoacoustic harmonic key, Camelot code, and 12-bin chroma profile.
+    pub harmony: crate::psychoacoustics::HarmonyProfile,
+    /// Measured human groove pocket (swing ratio, grid tightness, layback).
+    pub pocket: crate::psychoacoustics::GroovePocket,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -260,6 +264,12 @@ pub fn analyse_audio(audio: &Audio, sample_rate: u32, format: &str) -> Result<So
         },
     })
     .document;
+    let harmony = crate::psychoacoustics::analyze_harmony(&signal[from..end], rate);
+    let pocket_onsets: Vec<f64> = crate::detect_onsets(&beat_signal[from..end], rate, 256)
+        .into_iter()
+        .map(|seconds| from_seconds + seconds)
+        .collect();
+    let pocket = crate::psychoacoustics::analyze_groove_pocket(&pocket_onsets, bpm, beat_offset);
     let rung = document.target.as_ref().map_or(0.25, |target| target.rung);
     Ok(SourceRead {
         analysis: SourceAnalysis {
@@ -281,6 +291,8 @@ pub fn analyse_audio(audio: &Audio, sample_rate: u32, format: &str) -> Result<So
             genre,
             geometry,
             waveform: crate::waveform_envelope(&signal, 480),
+            harmony,
+            pocket,
         },
         document,
         envelope,

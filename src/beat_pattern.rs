@@ -777,6 +777,10 @@ pub enum Action {
         pad: usize,
         step: usize,
         velocity: f64,
+        #[serde(default)]
+        pitch: f64,
+        #[serde(default)]
+        nudge: f64,
     },
     RecordAt {
         pad: usize,
@@ -854,6 +858,8 @@ pub fn edit(input: EditInput) -> Pattern {
                 pad,
                 step,
                 velocity,
+                pitch: 0.0,
+                nudge: 0.0,
             },
         });
     }
@@ -938,6 +944,8 @@ pub fn edit(input: EditInput) -> Pattern {
             pad,
             step,
             velocity,
+            pitch,
+            nudge,
         } => {
             if !pattern.layers.iter().any(|layer| layer.pad == pad)
                 && pattern.layers.len() < MAX_LAYERS
@@ -947,9 +955,10 @@ pub fn edit(input: EditInput) -> Pattern {
             }
             if let Some(layer) = pattern.layers.iter_mut().find(|layer| layer.pad == pad) {
                 layer.notes.retain(|n| n.step != step);
-                layer
-                    .notes
-                    .push(Note::new(step, finite(velocity, 0.8, 0.01, 1.0)));
+                let mut note = Note::new(step, finite(velocity, 0.8, 0.01, 1.0));
+                note.pitch = finite(pitch, 0.0, -24.0, 24.0);
+                note.nudge = finite(nudge, 0.0, -0.48, 0.48);
+                layer.notes.push(note);
             }
         }
         Action::SetLayer {
@@ -1091,12 +1100,12 @@ pub fn timeline(pattern: Pattern) -> Timeline {
         notes.sort_by_key(|note| note.step);
         notes.dedup_by_key(|note| note.step);
         for (i, note) in notes.iter().enumerate() {
-            let start = (at(note.step) + finite(note.nudge, 0.0, -0.2, 0.2) * step_seconds)
+            let start = (at(note.step) + finite(note.nudge, 0.0, -0.48, 0.48) * step_seconds)
                 .clamp(0.0, duration_seconds - 0.001);
             let end = notes
                 .get(i + 1)
                 .map(|next| {
-                    (at(next.step) + finite(next.nudge, 0.0, -0.2, 0.2) * step_seconds)
+                    (at(next.step) + finite(next.nudge, 0.0, -0.48, 0.48) * step_seconds)
                         .max(start + 0.001)
                 })
                 .unwrap_or(duration_seconds);
