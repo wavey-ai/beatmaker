@@ -665,6 +665,27 @@ pub fn beatmaker_document() -> BeatmakerContract {
         rung_amounts,
         genres: vec![
             BeatmakerGenre {
+                id: "hiphop",
+                title: "MPC",
+                counted_bpm: [86.0, 96.0],
+                felt_bpm: [86.0, 96.0],
+                feel: "lock",
+            },
+            BeatmakerGenre {
+                id: "house",
+                title: "HOUSE",
+                counted_bpm: [120.0, 128.0],
+                felt_bpm: [120.0, 128.0],
+                feel: "lock",
+            },
+            BeatmakerGenre {
+                id: "garage",
+                title: "UKG",
+                counted_bpm: [130.0, 136.0],
+                felt_bpm: [130.0, 136.0],
+                feel: "flip",
+            },
+            BeatmakerGenre {
                 id: "dubstep",
                 title: "DUBSTEP",
                 counted_bpm: [138.0, 142.0],
@@ -676,13 +697,6 @@ pub fn beatmaker_document() -> BeatmakerContract {
                 title: "DUB",
                 counted_bpm: [70.0, 80.0],
                 felt_bpm: [70.0, 80.0],
-                feel: "lock",
-            },
-            BeatmakerGenre {
-                id: "house",
-                title: "HOUSE",
-                counted_bpm: [120.0, 128.0],
-                felt_bpm: [120.0, 128.0],
                 feel: "lock",
             },
             BeatmakerGenre {
@@ -1124,7 +1138,7 @@ mod tests {
             .wobble_rates
             .iter()
             .all(|hz| *hz <= contract.wobble_hz_maximum));
-        assert_eq!(contract.genres.len(), 5);
+        assert_eq!(contract.genres.len(), 7);
         let json = serde_json::to_string(&contract).unwrap();
         assert!(json.contains("\"rungTitles\""));
     }

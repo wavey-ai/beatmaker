@@ -210,9 +210,10 @@ pub fn generate(input: GenerateInput) -> Pattern {
         swing: match genre.as_str() {
             "house" => 0.12,
             "jungle" => 0.08,
-            "dub" => 0.16,
-            "hiphop" => 0.24,
-            "garage" => 0.22,
+            "dubstep" => 0.10,
+            "dub" => 0.22,
+            "hiphop" => 0.28,
+            "garage" => 0.30,
             _ => 0.0,
         },
         variation: input.variation,
@@ -608,20 +609,32 @@ fn phrase_bar(genre: &str, role: usize, bar: usize, variation: u32, pitched: boo
         ("hiphop", 0, true) => &[0, 6, 10, 14],
         ("garage", 0, false) => &[0, 6, 10],
         ("garage", 0, true) => &[0, 7, 10, 14],
-        ("jungle", 0, false) => &[0, 6, 10],
-        ("jungle", 0, true) => &[0, 3, 10, 14],
+        ("jungle", 0, false) => &[0, 2, 10],
+        ("jungle", 0, true) => &[0, 2, 10, 11],
         ("footwork", 0, false) => &[0, 3, 6, 10],
         ("footwork", 0, true) => &[0, 3, 8, 11, 14],
         ("dub" | "dubstep", 1, _) => &[8],
+        ("jungle", 1, false) => &[4, 7, 9, 12],
+        ("jungle", 1, true) => &[4, 7, 9, 14],
         ("footwork", 1, true) => &[4, 11, 12],
         (_, 1, _) => &[4, 12],
         ("house", 2, _) => &[0, 2, 4, 6, 8, 10, 12, 14],
+        ("dub", 2, false) => &[0, 2, 6, 8, 10, 14],
+        ("dub", 2, true) => &[2, 6, 10, 11, 14],
+        ("dubstep", 2, false) => &[2, 6, 10, 14],
+        ("dubstep", 2, true) => &[0, 3, 6, 10, 14],
+        ("garage", 2, false) => &[2, 3, 6, 10, 11, 14],
+        ("garage", 2, true) => &[2, 3, 6, 7, 10, 11, 14],
+        ("hiphop", 2, false) => &[0, 2, 4, 6, 7, 8, 10, 12, 14],
+        ("hiphop", 2, true) => &[0, 2, 4, 6, 8, 10, 12, 14, 15],
         ("jungle", 2, false) => &[0, 2, 3, 6, 8, 10, 11, 14],
         ("jungle", 2, true) => &[0, 2, 5, 6, 8, 10, 13, 14],
         ("footwork", 2, false) => &[0, 2, 5, 8, 10, 13],
         ("footwork", 2, true) => &[0, 3, 5, 8, 11, 13, 15],
         (_, 2, _) => &[0, 2, 4, 6, 8, 10, 12, 14],
         ("dub", _, _) => &[2, 6, 10, 14],
+        ("garage", _, false) => &[0, 3, 10],
+        ("garage", _, true) => &[2, 7, 14],
         (_, _, false) => &[0, 6, 10],
         (_, _, true) => &[2, 7, 14],
     };
@@ -640,8 +653,8 @@ fn phrase_bar(genre: &str, role: usize, bar: usize, variation: u32, pitched: boo
                 }
             }
             1 => {
-                if step == 11 {
-                    0.42
+                if step == 11 || (genre == "jungle" && (step == 7 || step == 9)) {
+                    0.36
                 } else {
                     0.91
                 }
@@ -673,8 +686,8 @@ fn phrase_bar(genre: &str, role: usize, bar: usize, variation: u32, pitched: boo
                 }
             }
             1 => {
-                if step == 11 {
-                    0.5
+                if step == 11 || (genre == "jungle" && (step == 7 || step == 9)) {
+                    0.52
                 } else {
                     1.0
                 }
@@ -696,6 +709,7 @@ fn phrase_bar(genre: &str, role: usize, bar: usize, variation: u32, pitched: boo
         };
         note.nudge = match (genre, role) {
             ("hiphop", 1) => 0.09,
+            ("garage", 1) => 0.03,
             ("hiphop" | "dub", 3) => 0.06,
             (_, 2) if step % 4 == 0 => 0.015 * ((bar + index + variant) % 3) as f64,
             _ => 0.0,

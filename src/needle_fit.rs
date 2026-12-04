@@ -763,7 +763,31 @@ struct Genre {
     grid: f64,
 }
 
-const GENRES: [Genre; 5] = [
+const GENRES: [Genre; 7] = [
+    Genre {
+        name: "hiphop",
+        counted: (86.0, 96.0),
+        felt: (86.0, 96.0),
+        wants: &[0.5, 0.25],
+        feel: "lock",
+        grid: 2.0,
+    },
+    Genre {
+        name: "house",
+        counted: (120.0, 128.0),
+        felt: (120.0, 128.0),
+        wants: &[0.5],
+        feel: "lock",
+        grid: 2.0,
+    },
+    Genre {
+        name: "garage",
+        counted: (130.0, 136.0),
+        felt: (130.0, 136.0),
+        wants: &[0.5, 2.0 / 3.0],
+        feel: "flip",
+        grid: 2.0,
+    },
     Genre {
         name: "dubstep",
         counted: (138.0, 142.0),
@@ -776,14 +800,6 @@ const GENRES: [Genre; 5] = [
         name: "dub",
         counted: (70.0, 80.0),
         felt: (70.0, 80.0),
-        wants: &[0.5],
-        feel: "lock",
-        grid: 2.0,
-    },
-    Genre {
-        name: "house",
-        counted: (120.0, 128.0),
-        felt: (120.0, 128.0),
         wants: &[0.5],
         feel: "lock",
         grid: 2.0,
@@ -1141,7 +1157,9 @@ pub fn propose_next_step(
     let musical_fit = |ring: &RingScore| {
         let density = (ring.onset_density / density_max).clamp(0.0, 1.0);
         let character = match target.genre.as_str() {
+            "hiphop" => ring.lock * 0.55 + (1.0 - (density - 0.45).abs()) * 0.45,
             "house" => ring.lock * 0.65 + (1.0 - (density - 0.55).abs()) * 0.35,
+            "garage" => ring.flip * 0.5 + (1.0 - (density - 0.55).abs()) * 0.5,
             "dub" => (1.0 - density) * 0.7 + ring.lock * 0.3,
             "dubstep" => ring.flip * 0.55 + (1.0 - (density - 0.4).abs()) * 0.45,
             "jungle" => density * 0.6 + ring.flip * 0.4,
@@ -2020,7 +2038,7 @@ mod tests {
     #[test]
     fn reach_never_slows_the_record_and_leans_up_a_little() {
         let reaches = reach(108.0, 45.0, 16.0, 90.0, &[]);
-        assert_eq!(reaches.len(), 5);
+        assert_eq!(reaches.len(), 7);
         for entry in &reaches {
             assert!(
                 entry.rpm >= 45.0 - 1e-9,
